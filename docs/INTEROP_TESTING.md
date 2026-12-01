@@ -45,8 +45,9 @@ uploaded by run `46764261307`. The XML results were retrieved and parsed; the
 three test classes reported 4 + 5 + 2 = 11 successful tests.
 
 The Relay workflow uploads JUnit XML and HTML test reports for subsequent runs.
-The test-only branch head at the time of this record was
-`dd27be1e4fc4915e48f8ab26679f8c8c76c90531`.
+The successful Relay test run above executed against commit
+`dd27be1e4fc4915e48f8ab26679f8c8c76c90531`. The documentation closure was
+recorded separately in commit `ef5184ec59402979c3c6a0fe622f35df4db1b6b4`.
 
 ## Explicit scope boundary
 
