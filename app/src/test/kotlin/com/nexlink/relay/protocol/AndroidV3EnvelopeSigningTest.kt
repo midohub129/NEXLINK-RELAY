@@ -1,5 +1,8 @@
 package com.nexlink.relay.protocol
 
+import java.io.ByteArrayInputStream
+import java.io.DataInputStream
+import java.nio.charset.StandardCharsets.UTF_8
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -51,14 +54,20 @@ class AndroidV3EnvelopeSigningTest {
 
     @Test
     fun utf8ByteLengthIsUsedForNonAsciiStrings() {
+        val expected = "رسالة".toByteArray(UTF_8)
         val bytes = AndroidV3EnvelopeSigning.signingBytes(
             "رسالة", "اقتران", 1, "جهاز-أ", "جهاز-ب", "TEXT", 1L, "Y2lwaGVydGV4"
         )
-        assertContentEquals(
-            byteArrayOf(0, 0, 0, 10, 0xD8.toByte(), 0xB1.toByte(), 0xD8.toByte(), 0xB3.toByte(),
-                0xD8.toByte(), 0xA7.toByte(), 0xD9.toByte(), 0x84.toByte(), 0xD8.toByte(), 0xA9.toByte()),
-            bytes.copyOfRange(4, 18)
-        )
+
+        DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+            val domainLength = input.readInt()
+            input.skipNBytes(domainLength.toLong())
+            assertEquals(AndroidV3EnvelopeSigning.PROTOCOL_VERSION, input.readInt())
+
+            val encodedMessageIdLength = input.readInt()
+            assertEquals(expected.size, encodedMessageIdLength)
+            assertContentEquals(expected, input.readNBytes(encodedMessageIdLength))
+        }
     }
 
     @Test
