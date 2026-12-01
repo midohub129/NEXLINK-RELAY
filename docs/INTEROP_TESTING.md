@@ -25,6 +25,38 @@ production configuration or artifacts intended for release.
   ciphertext with the exact v3 context encoding.
 - Mutating a signed envelope field invalidates the signature.
 - Mutating an HPKE-bound context field prevents decryption.
+- The signing-byte implementation matches the pinned Android vector, including UTF-8
+  byte lengths and field mutation coverage.
+- The fixture is exactly one valid JSON object, has no BOM or trailing content, and
+  contains every field required by the interoperability tests.
 
-This is a cryptographic interoperability test, not a test of the live WebSocket,
-authentication, database persistence, delivery receipts, or end-to-end network flow.
+## Verified CI results
+
+The interoperability phase is closed for the v3 cryptographic contract and fixture
+integrity checks. The recorded CI evidence is:
+
+| Repository | Branch | Workflow run | Result |
+|---|---|---:|---|
+| Android `midohub129/NEXLINK` | `test/android-v3-relay-interop` | [46698726403](https://github.com/midohub129/NEXLINK/actions/runs/46698726403) | Success; 191 instrumentation tests, 0 failures |
+| Relay `midohub129/NEXLINK-RELAY` | `test/android-v3-relay-interop` | [46764261307](https://github.com/midohub129/NEXLINK-RELAY/actions/runs/46764261307) | Success; 11 JUnit tests, 0 failures/errors/skips |
+
+Relay JUnit artifact: `relay-junit-results` (artifact ID `15549330813`),
+uploaded by run `46764261307`. The XML results were retrieved and parsed; the
+three test classes reported 4 + 5 + 2 = 11 successful tests.
+
+The Relay workflow uploads JUnit XML and HTML test reports for subsequent runs.
+The test-only branch head at the time of this record was
+`dd27be1e4fc4915e48f8ab26679f8c8c76c90531`.
+
+## Explicit scope boundary
+
+This phase proves cryptographic interoperability and fixture integrity only. It does
+**not** prove a live WebSocket connection, device authentication, session creation or
+revocation, pairing authorization, database persistence, message routing, durable
+delivery, acknowledgements, retry behavior, or disconnect recovery.
+
+The Relay repository is still a scaffold: its current application exposes only
+`/health/live` and a temporary `/health/ready` response. Authentication and message
+relay behavior are not implemented. The next phase must separately implement and
+integration-test those service behaviors; passing this interoperability suite must
+not be represented as proof that Relay is operational.
