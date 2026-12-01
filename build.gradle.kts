@@ -21,7 +21,19 @@ dependencies {
     testImplementation("io.ktor:ktor-server-test-host-jvm:$ktorVersion")
 }
 
-kotlin { jvmToolchain(21) }
+kotlin {
+    jvmToolchain(21)
+    sourceSets {
+        main {
+            kotlin.srcDir("app/src/main/kotlin")
+            resources.srcDir("app/src/main/resources")
+        }
+        test {
+            kotlin.srcDir("app/src/test/kotlin")
+            resources.srcDir("app/src/test/resources")
+        }
+    }
+}
 
 application { mainClass.set("com.nexlink.relay.ApplicationKt") }
 
