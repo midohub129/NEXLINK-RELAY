@@ -21,6 +21,8 @@ dependencies {
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
     testImplementation("io.ktor:ktor-server-test-host-jvm:$ktorVersion")
+    // Test-only: real Tink keysets and signatures to prove the wire-level contract with Android.
+    testImplementation("com.google.crypto.tink:tink:1.18.0")
 }
 
 kotlin {

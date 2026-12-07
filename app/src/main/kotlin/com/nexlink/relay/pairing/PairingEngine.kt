@@ -13,19 +13,25 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Base64
 
-/** Public key as the relay stores it. Extracting `rawPublicKey` from the Tink keyset is a later batch. */
-class PublicKeyMaterial(
+/**
+ * Public key as the relay stores it. The only way to build one is from a serialized Tink public keyset:
+ * the raw key and the Tink key id are derived from that keyset, never supplied separately.
+ */
+class PublicKeyMaterial private constructor(
     val keysetPublic: ByteArray,
     val rawPublicKey: ByteArray,
     val tinkKeyId: Long,
-    val keyFormatVersion: Int = 0
+    val keyFormatVersion: Int
 ) {
-    init {
-        require(rawPublicKey.size == 32) { "raw Ed25519 key must be 32 bytes" }
-        require(keysetPublic.size in 1..256) { "keyset size out of range" }
-    }
-
     val fingerprint: ByteArray get() = KeyFingerprint.of(rawPublicKey)
+
+    companion object {
+        /** @throws IllegalArgumentException when the keyset is not exactly one ENABLED Ed25519/TINK public key. */
+        fun fromTinkKeyset(keyset: ByteArray): PublicKeyMaterial {
+            val parsed = TinkPublicKeyset.parse(keyset)
+            return PublicKeyMaterial(keyset.copyOf(), parsed.rawPublicKey, parsed.tinkKeyId, parsed.keyFormatVersion)
+        }
+    }
 }
 
 class IssuedChallenge(val id: String, val nonce: ByteArray, val expiresAt: Instant)
@@ -154,16 +160,7 @@ class PairingEngine(
             return rejected(RejectReason.PROOF_INVALID)
         }
         val existing = lockPairing(c, req.pairingId)
-        if (existing != null) {
-            if (expireIfDue(c, req.pairingId, existing, now)) return rejected(RejectReason.CONFLICT)
-            val adminKey = activeKey(c, req.pairingId, PairingRole.ADMIN)
-            val liveCode = liveCode(c, req.pairingId)
-            val same = existing.status == "PENDING" && adminKey != null && liveCode != null &&
-                adminKey.deviceId == req.adminDeviceId &&
-                MessageDigest.isEqual(adminKey.fingerprint, req.admin.fingerprint) &&
-                MessageDigest.isEqual(liveCode.hash, req.codeHash)
-            return if (same) EnrollmentResult.Replayed(existing.expiresAt) else rejected(RejectReason.CONFLICT)
-        }
+        if (existing != null) return replayOrConflict(c, req, existing, now)
         val expires = now.plus(PENDING_TTL)
         val sp = c.setSavepoint()
         try {
@@ -183,10 +180,25 @@ class PairingEngine(
         } catch (e: SQLException) {
             if (e.sqlState != "23505") throw e
             c.rollback(sp)
-            return rejected(RejectReason.CONFLICT)
+            // Either a concurrent equivalent create committed first (pairing_id collision) or the key is
+            // registered elsewhere. Re-read under lock: an equivalent request gets the same answer.
+            val winner = lockPairing(c, req.pairingId) ?: return rejected(RejectReason.CONFLICT)
+            return replayOrConflict(c, req, winner, now)
         }
         beforeCommit?.invoke()
         return EnrollmentResult.Success(expires)
+    }
+
+    /** An existing pairing answers an equivalent create again; anything else is a conflict. */
+    private fun replayOrConflict(c: Connection, req: CreateRequest, existing: PairingRow, now: Instant): EnrollmentResult {
+        if (expireIfDue(c, req.pairingId, existing, now)) return rejected(RejectReason.CONFLICT)
+        val adminKey = activeKey(c, req.pairingId, PairingRole.ADMIN)
+        val liveCode = liveCode(c, req.pairingId)
+        val same = existing.status == "PENDING" && adminKey != null && liveCode != null &&
+            adminKey.deviceId == req.adminDeviceId &&
+            MessageDigest.isEqual(adminKey.fingerprint, req.admin.fingerprint) &&
+            MessageDigest.isEqual(liveCode.hash, req.codeHash)
+        return if (same) EnrollmentResult.Replayed(existing.expiresAt) else rejected(RejectReason.CONFLICT)
     }
 
     // ---- activate (linked device proves the code and its own key) ---------------------------

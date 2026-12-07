@@ -1,5 +1,11 @@
 package com.nexlink.relay.pairing
 
+import com.google.crypto.tink.KeyTemplates
+import com.google.crypto.tink.KeysetHandle
+import com.google.crypto.tink.PublicKeySign
+import com.google.crypto.tink.RegistryConfiguration
+import com.google.crypto.tink.TinkProtoKeysetFormat
+import com.google.crypto.tink.signature.SignatureConfig
 import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -11,10 +17,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import java.nio.ByteBuffer
-import java.security.KeyPairGenerator
 import java.security.SecureRandom
-import java.security.Signature
 import java.sql.Connection
 import java.sql.DriverManager
 import java.time.Clock
@@ -75,18 +78,19 @@ class PairingEngineTest {
     // ---- test party: a device with its own Ed25519 key, signing the way Tink TINK output does ----
 
     private inner class Party(val id: String) {
-        private val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val raw: ByteArray = pair.public.encoded.copyOfRange(pair.public.encoded.size - 32, pair.public.encoded.size)
-        val tinkKeyId: Long = (SecureRandom().nextInt().toLong() and 0x7fffffffL) or 1L
-        val material = PublicKeyMaterial(byteArrayOf(1, 2, 3), raw, tinkKeyId)
+        private val handle: KeysetHandle = KeysetHandle.generateNew(KeyTemplates.get("ED25519"))
+        private val signer: PublicKeySign = handle.getPrimitive(RegistryConfiguration.get(), PublicKeySign::class.java)
+        val keyset: ByteArray = TinkProtoKeysetFormat.serializeKeysetWithoutSecret(handle.publicKeysetHandle)
+        val material: PublicKeyMaterial = PublicKeyMaterial.fromTinkKeyset(keyset)
+        val raw: ByteArray get() = material.rawPublicKey
         val fp: ByteArray get() = material.fingerprint
 
-        fun sign(message: ByteArray): ByteArray {
-            val s = Signature.getInstance("Ed25519")
-            s.initSign(pair.private)
-            s.update(message)
-            return byteArrayOf(1) + ByteBuffer.allocate(4).putInt(tinkKeyId.toInt()).array() + s.sign()
-        }
+        /** A real Tink signature (TINK prefix included). */
+        fun sign(message: ByteArray): ByteArray = signer.sign(message)
+    }
+
+    init {
+        SignatureConfig.register()
     }
 
     private var counter = 0
@@ -431,6 +435,154 @@ class PairingEngineTest {
         val (p, admin, _) = readyPending(e)
         rejected(confirm(e, p, admin, Party("nobody").fp), RejectReason.CONFLICT)
         assertEquals("PENDING", status(p))
+    }
+
+    // ---- closure fixes: key binding, concurrent create, code lifecycle, rollbacks ----------------
+
+    @Test
+    fun storedKeyMaterialIsDerivedFromTheKeysetItself() {
+        val e = engine()
+        val (p, admin, _) = readyPending(e)
+        assertEquals(admin.keyset.joinToString("") { "%02x".format(it) }, scalar("SELECT encode(keyset_public,'hex') FROM pairing_keys WHERE pairing_id='$p'"))
+        assertEquals(admin.raw.joinToString("") { "%02x".format(it) }, scalar("SELECT encode(raw_public_key,'hex') FROM pairing_keys WHERE pairing_id='$p'"))
+        assertEquals(admin.material.tinkKeyId.toString(), scalar("SELECT tink_key_id FROM pairing_keys WHERE pairing_id='$p'"))
+    }
+
+    @Test
+    fun concurrentEquivalentCreatesAllGetTheSameAnswerAndOneRow() {
+        val e = engine()
+        val admin = Party("admin-race")
+        val p = pid()
+        val code = newCode()
+        val n = 6
+        val gate = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(n)
+        val futures = (1..n).map { pool.submit<EnrollmentResult> { gate.await(); create(e, admin, p, code) } }
+        gate.countDown()
+        val results = futures.map { it.get(60, TimeUnit.SECONDS) }
+        pool.shutdown()
+        assertEquals(1, results.count { it is EnrollmentResult.Success }, results.toString())
+        assertEquals(n - 1, results.count { it is EnrollmentResult.Replayed }, results.toString())
+        assertEquals("1", scalar("SELECT count(*) FROM pairings WHERE pairing_id='$p'"))
+        assertEquals("1", scalar("SELECT count(*) FROM pairing_keys WHERE pairing_id='$p'"))
+        assertEquals("1", scalar("SELECT count(*) FROM enrollment_codes WHERE pairing_id='$p'"))
+        assertEquals("1", scalar("SELECT count(*) FROM audit_events WHERE pairing_id='$p' AND event='PAIRING_CREATED'"))
+    }
+
+    @Test
+    fun concurrentCreatesWithDifferentCodesLeaveOneWinnerAndConflicts() {
+        val e = engine()
+        val admin = Party("admin-race2")
+        val p = pid()
+        val n = 4
+        val gate = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(n)
+        val futures = (1..n).map { pool.submit<EnrollmentResult> { gate.await(); create(e, admin, p, newCode()) } }
+        gate.countDown()
+        val results = futures.map { it.get(60, TimeUnit.SECONDS) }
+        pool.shutdown()
+        assertEquals(1, results.count { it is EnrollmentResult.Success }, results.toString())
+        assertEquals(n - 1, results.count { it == EnrollmentResult.Rejected(RejectReason.CONFLICT) }, results.toString())
+        assertEquals("1", scalar("SELECT count(*) FROM pairings WHERE pairing_id='$p'"))
+    }
+
+    @Test
+    fun consumedCodeCanNeverBeUsedAgain() {
+        val e = engine()
+        val (p, admin, code) = readyPending(e)
+        val first = Party("first-linked")
+        assertTrue(activate(e, p, first, admin, code) is EnrollmentResult.Success)
+        rejected(activate(e, p, Party("second-linked"), admin, code), RejectReason.CONFLICT)
+        assertTrue(confirm(e, p, admin, first.fp) is EnrollmentResult.Success)
+        rejected(activate(e, p, Party("third-linked"), admin, code), RejectReason.CONFLICT)
+        assertEquals("first-linked", scalar("SELECT consumed_by_device_id FROM enrollment_codes WHERE pairing_id='$p'"))
+        assertEquals("1", scalar("SELECT count(*) FROM pairing_members WHERE pairing_id='$p' AND role='LINKED'"))
+    }
+
+    @Test
+    fun expiredCodeOnALivePairingIsRejectedWithoutSideEffects() {
+        val e = engine()
+        val (p, admin, code) = readyPending(e)
+        // Make the code (not the pairing) expire early: the pairing stays valid for 10 minutes.
+        connect().use { c ->
+            c.createStatement().use { it.execute("UPDATE enrollment_codes SET expires_at = created_at + interval '1 minute' WHERE pairing_id='$p'") }
+        }
+        clock.now = clock.now.plus(Duration.ofMinutes(2))
+        rejected(activate(e, p, Party("late-code"), admin, code), RejectReason.CODE_INVALID)
+        assertEquals("PENDING", status(p))
+        assertNull(scalar("SELECT consumed_at FROM enrollment_codes WHERE pairing_id='$p'"))
+        assertEquals("0", scalar("SELECT failed_attempts FROM enrollment_codes WHERE pairing_id='$p'"))
+        assertEquals(1, activeKeys(p))
+    }
+
+    @Test
+    fun revokedKeysAreNotAcceptedForConfirmOrActivate() {
+        val e = engine()
+        val (p, admin, code) = readyPending(e)
+        val linked = Party("linked-rv")
+        assertTrue(activate(e, p, linked, admin, code) is EnrollmentResult.Success)
+        val (p2, admin2, code2) = readyPending(e)
+        revokePairing(p)
+        revokePairing(p2)
+        // A valid admin signature over the right fingerprint no longer counts once the keys are revoked.
+        rejected(confirm(e, p, admin, linked.fp), RejectReason.CONFLICT)
+        rejected(activate(e, p2, Party("late-linked"), admin2, code2), RejectReason.CONFLICT)
+        assertEquals("REVOKED", status(p))
+        assertEquals("REVOKED", status(p2))
+        assertEquals(0, activeKeys(p))
+        assertEquals(0, activeKeys(p2))
+    }
+
+    private fun revokePairing(p: String) {
+        connect().use { c ->
+            c.autoCommit = false
+            c.createStatement().use {
+                it.execute("UPDATE pairing_keys SET status='REVOKED', revoked_at=now() WHERE pairing_id='$p' AND status='ACTIVE'")
+                it.execute("UPDATE enrollment_codes SET invalidated_at=now() WHERE pairing_id='$p' AND consumed_at IS NULL AND superseded_at IS NULL AND invalidated_at IS NULL")
+                it.execute("UPDATE pairings SET status='REVOKED', expires_at=NULL, revoked_at=now(), revoked_by_role='ADMIN' WHERE pairing_id='$p'")
+            }
+            c.commit()
+        }
+    }
+
+    @Test
+    fun failureInTheMiddleOfCreateRollsEverythingBack() {
+        val boom = engine(beforeCommit = { throw IllegalStateException("injected") })
+        val plain = engine()
+        val admin = Party("admin-boom")
+        val p = pid()
+        val code = newCode()
+        val h = EnrollmentCode.hash(code)
+        val ch = plain.issueChallenge(PopPurpose.PAIRING_CREATE, null)!!
+        val pre = Pop.preimage(PopPurpose.PAIRING_CREATE, server, p, admin.id, PairingRole.ADMIN, ch.nonce, ch.expiresAt.toEpochMilli(), admin.fp, h)
+        val req = CreateRequest(p, admin.id, admin.material, h, ch.id, ch.nonce, admin.sign(pre))
+        assertThrows(IllegalStateException::class.java) { boom.createPairing(req) }
+        assertNull(status(p))
+        assertEquals("0", scalar("SELECT count(*) FROM pairing_keys WHERE pairing_id='$p'"))
+        assertEquals("0", scalar("SELECT count(*) FROM enrollment_codes WHERE pairing_id='$p'"))
+        assertEquals("0", scalar("SELECT count(*) FROM audit_events WHERE pairing_id='$p'"))
+        assertNull(scalar("SELECT consumed_at FROM auth_challenges WHERE id='${ch.id}'"))
+        // nothing was spent: the identical request still succeeds
+        assertTrue(plain.createPairing(req) is EnrollmentResult.Success)
+    }
+
+    @Test
+    fun failureInTheMiddleOfConfirmRollsEverythingBack() {
+        val boom = engine(beforeCommit = { throw IllegalStateException("injected") })
+        val plain = engine()
+        val (p, admin, code) = readyPending(plain)
+        val linked = Party("linked-cb")
+        assertTrue(activate(plain, p, linked, admin, code) is EnrollmentResult.Success)
+        val ch = plain.issueChallenge(PopPurpose.PAIRING_CONFIRM, p)!!
+        val pre = Pop.preimage(PopPurpose.PAIRING_CONFIRM, server, p, admin.id, PairingRole.ADMIN, ch.nonce, ch.expiresAt.toEpochMilli(), admin.fp, linked.fp)
+        val req = ConfirmRequest(p, admin.id, linked.fp, ch.id, ch.nonce, admin.sign(pre))
+        assertThrows(IllegalStateException::class.java) { boom.confirm(req) }
+        assertEquals("AWAITING_CONFIRMATION", status(p))
+        assertEquals(2, activeKeys(p))
+        assertNull(scalar("SELECT consumed_at FROM auth_challenges WHERE id='${ch.id}'"))
+        assertEquals("0", scalar("SELECT count(*) FROM audit_events WHERE pairing_id='$p' AND event='PAIRING_CONFIRMED'"))
+        assertTrue(plain.confirm(req) is EnrollmentResult.Success)
+        assertEquals("ACTIVE", status(p))
     }
 
     // ---- hygiene ----------------------------------------------------------------------------
