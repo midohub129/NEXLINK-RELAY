@@ -96,9 +96,18 @@ class TinkCompatibilityTest {
 
     @Test
     fun aKeysetAndARawKeyCannotBeSuppliedSeparately() {
-        assertTrue(PublicKeyMaterial::class.java.constructors.none { Modifier.isPublic(it.modifiers) })
         val a = Key()
         val b = Key()
+        // Declared constructors are not public. Kotlin also emits a synthetic accessor for the companion;
+        // even that one must refuse a raw key that is not the keyset's.
+        val ctors = PublicKeyMaterial::class.java.declaredConstructors
+        assertTrue(ctors.filter { !it.isSynthetic }.none { Modifier.isPublic(it.modifiers) })
+        ctors.filter { it.isSynthetic && it.parameterCount == 5 }.forEach { ctor ->
+            val ex = assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
+                ctor.newInstance(a.keyset, PublicKeyMaterial.fromTinkKeyset(b.keyset).rawPublicKey, a.tinkId.toLong() and 0xffffffffL, 0, null)
+            }
+            assertTrue(ex.cause is IllegalArgumentException, ex.cause.toString())
+        }
         val ma = PublicKeyMaterial.fromTinkKeyset(a.keyset)
         // The material of keyset A can never verify as key B, whatever the caller says about the raw bytes.
         assertFalse(java.util.Arrays.equals(ma.rawPublicKey, PublicKeyMaterial.fromTinkKeyset(b.keyset).rawPublicKey))

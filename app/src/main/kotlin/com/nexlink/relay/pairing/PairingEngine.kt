@@ -23,6 +23,15 @@ class PublicKeyMaterial private constructor(
     val tinkKeyId: Long,
     val keyFormatVersion: Int
 ) {
+    init {
+        // Holds for every construction path, including the synthetic accessor the compiler generates:
+        // the raw key and key id must be exactly what the keyset says.
+        val fromKeyset = TinkPublicKeyset.parse(keysetPublic)
+        require(MessageDigest.isEqual(fromKeyset.rawPublicKey, rawPublicKey)) { "raw key does not match the keyset" }
+        require(fromKeyset.tinkKeyId == tinkKeyId) { "key id does not match the keyset" }
+        require(fromKeyset.keyFormatVersion == keyFormatVersion) { "format version does not match the keyset" }
+    }
+
     val fingerprint: ByteArray get() = KeyFingerprint.of(rawPublicKey)
 
     companion object {
