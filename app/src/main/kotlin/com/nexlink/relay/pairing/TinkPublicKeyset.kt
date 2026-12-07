@@ -13,7 +13,8 @@ internal object TinkPublicKeyset {
     const val TYPE_URL = "type.googleapis.com/google.crypto.tink.Ed25519PublicKey"
     private const val STATUS_ENABLED = 1L
     private const val PREFIX_TINK = 1L
-    private const val MATERIAL_ASYMMETRIC_PUBLIC = 4L
+    // Tink KeyData.KeyMaterialType: UNKNOWN=0, SYMMETRIC=1, ASYMMETRIC_PRIVATE=2, ASYMMETRIC_PUBLIC=3, REMOTE=4
+    private const val MATERIAL_ASYMMETRIC_PUBLIC = 3L
 
     class Parsed(val rawPublicKey: ByteArray, val tinkKeyId: Long, val keyFormatVersion: Int)
 
