@@ -138,7 +138,8 @@ class AndroidFixtureInteropTest {
     /** Proper re-serialisation: new type_url with every enclosing length recomputed. */
     private fun withTypeUrl(newUrl: String): ByteArray {
         val top = R(keyset)
-        assertEquals(0x08, top.varint()); val primary = top.varint().toLong().let { _ -> keyset.copyOfRange(1, top.p) }
+        assertEquals(0x08, top.varint()); top.varint()
+        val primary = keyset.copyOfRange(0, top.p) // tag byte + primary_key_id varint
         assertEquals(0x12, top.varint()); val key = top.bytes()
         val k = R(key)
         assertEquals(0x0a, k.varint()); val keyData = k.bytes()
