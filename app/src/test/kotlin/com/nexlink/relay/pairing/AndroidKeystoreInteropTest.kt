@@ -46,7 +46,7 @@ class AndroidKeystoreInteropTest {
             signerFingerprint = material.fingerprint,
             extra = bytes("codeHash")
         )
-        assertArrayEquals("Android and Relay must construct identical PoP bytes", expectedPreimage, bytes("preimage"))
+        assertArrayEquals(expectedPreimage, bytes("preimage"), "Android and Relay must construct identical PoP bytes")
 
         val signature = bytes("signature")
         assertEquals(69, signature.size, "Android Tink ED25519 must emit the TINK-prefixed signature")
