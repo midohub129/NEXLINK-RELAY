@@ -97,7 +97,7 @@ class NoMigrationAtStartTest : HttpTestBase() {
 
     @Test
     fun serviceDoesNotMigrateAnEmptySchema() {
-        val check = FlywaySchemaCheck(FlywaySchemaCheck.newFlyway(url!!, user, password, schema)) { connectAs(user, password) }
+        val check = FlywaySchemaCheck(FlywaySchemaCheck.newFlyway(url!!, user, password, schema), connect = { connectAs(user, password) })
         withApp(deps(schemaCheck = check)) {
             val ready = client.get("/health/ready")
             assertEquals(HttpStatusCode.ServiceUnavailable, ready.status)
