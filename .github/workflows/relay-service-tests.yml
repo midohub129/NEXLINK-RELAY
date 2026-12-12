@@ -2,7 +2,7 @@ name: Relay service tests
 
 on:
   push:
-    branches: [feature/relay-phase1-foundation, feature/relay-phase2a-sessions, feature/relay-phase2b-a-schema, feature/relay-phase2b-b-enrollment, feature/relay-d0-android-interop]
+    branches: [feature/relay-phase1-foundation, feature/relay-phase2a-sessions, feature/relay-phase2b-a-schema, feature/relay-phase2b-b-enrollment, feature/relay-d0-android-interop, feature/relay-h1-http]
   pull_request:
     branches: [main]
 

@@ -1,0 +1,360 @@
+package com.nexlink.relay.http
+
+import com.nexlink.relay.pairing.ActivateRequest
+import com.nexlink.relay.pairing.ConfirmRequest
+import com.nexlink.relay.pairing.CreateRequest
+import com.nexlink.relay.pairing.EnrollmentResult
+import com.nexlink.relay.pairing.IssuedChallenge
+import com.nexlink.relay.pairing.PairingEngine
+import com.nexlink.relay.pairing.PopPurpose
+import com.nexlink.relay.pairing.PublicKeyMaterial
+import com.nexlink.relay.pairing.RejectReason
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.plugins.origin
+import io.ktor.server.request.contentType
+import io.ktor.server.request.receive
+import io.ktor.server.response.header
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.post
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import org.slf4j.LoggerFactory
+import java.security.SecureRandom
+import java.sql.Connection
+import java.sql.SQLException
+import java.time.Clock
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.Base64
+import kotlin.coroutines.cancellation.CancellationException
+
+// ---- request / response bodies (R-HTTP 4). Unknown fields are rejected, every field is required. ---------
+
+@Serializable
+class ChallengeBody(val purpose: String, val pairingId: String? = null)
+
+@Serializable
+class CreatePairingBody(
+    val pairingId: String,
+    val adminDeviceId: String,
+    val adminSigningKeyset: String,
+    val codeHash: String,
+    val challengeId: String,
+    val nonce: String,
+    val pop: String
+)
+
+@Serializable
+class ActivateBody(
+    val code: String,
+    val linkedDeviceId: String,
+    val linkedSigningKeyset: String,
+    val challengeId: String,
+    val nonce: String,
+    val pop: String
+)
+
+@Serializable
+class ConfirmBody(
+    val adminDeviceId: String,
+    val linkedKeyFingerprint: String,
+    val challengeId: String,
+    val nonce: String,
+    val pop: String
+)
+
+@Serializable
+class ChallengeResponse(val challengeId: String, val nonce: String, val expiresAtMillis: Long)
+
+@Serializable
+class PairingStateResponse(val status: String, val expiresAtMillis: Long)
+
+@Serializable
+class PairingStatusOnlyResponse(val status: String)
+
+/** Everything the pairing routes need. Tests build it with their own engine, clock and source resolver. */
+class PairingHttpDeps(
+    val engine: PairingEngine,
+    val connect: () -> Connection,
+    val schema: SchemaCheck,
+    val limits: ChallengeLimits,
+    val sourceOf: (ApplicationCall) -> String,
+    val clock: Clock = Clock.systemUTC(),
+    val log: (String) -> Unit = DEFAULT_LOG,
+    val random: SecureRandom = SecureRandom(),
+    val purgeEveryMinutes: Long = 5,
+    val onStop: () -> Unit = {}
+) {
+    companion object {
+        private val logger = LoggerFactory.getLogger("com.nexlink.relay.http")
+        val DEFAULT_LOG: (String) -> Unit = { logger.warn(it) }
+    }
+}
+
+object HttpRules {
+    const val MAX_BODY_BYTES = 8 * 1024
+    const val REJECTED_BODY = "{\"error\":\"REQUEST_REJECTED\"}"
+    const val UNAVAILABLE_BODY = "{\"error\":\"UNAVAILABLE\"}"
+
+    /** The engine does not expose when the throttle lifts; the window is the upper bound (documented). */
+    const val ACTIVATE_THROTTLE_RETRY_SECONDS = 600L
+    const val OPEN_CAP_RETRY_SECONDS = 5L
+
+    val CHALLENGE_PURPOSES: Map<String, PopPurpose> = mapOf(
+        "PAIRING_CREATE" to PopPurpose.PAIRING_CREATE,
+        "PAIRING_ACTIVATE" to PopPurpose.PAIRING_ACTIVATE,
+        "PAIRING_CONFIRM" to PopPurpose.PAIRING_CONFIRM
+    )
+
+    private val challengeId = Regex("^[A-Za-z0-9_-]{1,128}$")
+    fun validChallengeId(s: String): Boolean = challengeId.matches(s)
+
+    /**
+     * Standard Base64 with padding, strictly decoded (no whitespace, no alphabet mix, canonical form).
+     * Returns null when the text is not exactly that or the decoded length is outside [min, max].
+     */
+    fun strictBase64(text: String, min: Int, max: Int): ByteArray? {
+        if (text.length > 4 * ((max + 2) / 3)) return null
+        val bytes = try {
+            Base64.getDecoder().decode(text)
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
+        if (bytes.size < min || bytes.size > max) return null
+        if (Base64.getEncoder().encodeToString(bytes) != text) return null
+        return bytes
+    }
+
+    /** A proof is a 64-byte Ed25519 signature or the 69-byte Tink TINK form. */
+    fun strictProof(text: String): ByteArray? {
+        val b = strictBase64(text, 64, 69) ?: return null
+        return if (b.size == 64 || b.size == 69) b else null
+    }
+
+    /** Engine reason -> HTTP status. MALFORMED never depends on state; every other rejection is one 401. */
+    fun rejectStatus(reason: RejectReason): HttpStatusCode =
+        if (reason == RejectReason.MALFORMED) HttpStatusCode.BadRequest else HttpStatusCode.Unauthorized
+}
+
+private val strictJson = Json { ignoreUnknownKeys = false; isLenient = false }
+
+private suspend fun ApplicationCall.respondRejected(status: HttpStatusCode, retryAfterSeconds: Long? = null) {
+    if (retryAfterSeconds != null) response.header(HttpHeaders.RetryAfter, retryAfterSeconds.toString())
+    respondText(HttpRules.REJECTED_BODY, ContentType.Application.Json, status)
+}
+
+private suspend fun ApplicationCall.respondUnavailable(status: HttpStatusCode) {
+    respondText(HttpRules.UNAVAILABLE_BODY, ContentType.Application.Json, status)
+}
+
+/** Reads the body once. Wrong content type -> 415, too large -> 400. Both with the generic body. */
+private suspend fun ApplicationCall.readBody(): ByteArray? {
+    if (!request.contentType().match(ContentType.Application.Json)) {
+        respondRejected(HttpStatusCode.UnsupportedMediaType)
+        return null
+    }
+    val declared = request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+    if (declared != null && declared > HttpRules.MAX_BODY_BYTES) {
+        respondRejected(HttpStatusCode.BadRequest)
+        return null
+    }
+    val bytes = receive<ByteArray>()
+    if (bytes.size > HttpRules.MAX_BODY_BYTES) {
+        respondRejected(HttpStatusCode.BadRequest)
+        return null
+    }
+    return bytes
+}
+
+private fun <T> decode(bytes: ByteArray, serializer: kotlinx.serialization.KSerializer<T>): T? = try {
+    strictJson.decodeFromString(serializer, String(bytes, Charsets.UTF_8))
+} catch (e: SerializationException) {
+    null
+} catch (e: IllegalArgumentException) {
+    null
+}
+
+private fun jsonOf(response: ChallengeResponse): String = strictJson.encodeToString(ChallengeResponse.serializer(), response)
+
+private fun stateJson(expiresAt: Instant?, status: String): String =
+    strictJson.encodeToString(PairingStateResponse.serializer(), PairingStateResponse(status, expiresAt?.toEpochMilli() ?: 0L))
+
+/** Shared handling: schema health, unexpected failures. Nothing about the failure is ever returned. */
+private suspend fun ApplicationCall.guarded(deps: PairingHttpDeps, block: suspend () -> Unit) {
+    val healthy = withContext(Dispatchers.IO) { deps.schema.isHealthy() }
+    if (!healthy) {
+        respondUnavailable(HttpStatusCode.ServiceUnavailable)
+        return
+    }
+    try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: SQLException) {
+        deps.log("pairing request failed: " + e.javaClass.simpleName)
+        respondUnavailable(HttpStatusCode.ServiceUnavailable)
+    } catch (e: Exception) {
+        deps.log("pairing request failed: " + e.javaClass.simpleName)
+        respondUnavailable(HttpStatusCode.InternalServerError)
+    }
+}
+
+private suspend fun ApplicationCall.respondResult(
+    result: EnrollmentResult,
+    ok: HttpStatusCode,
+    body: (Instant?) -> String
+) {
+    when (result) {
+        is EnrollmentResult.Success -> respondText(body(result.expiresAt), ContentType.Application.Json, ok)
+        is EnrollmentResult.Replayed -> respondText(body(result.expiresAt), ContentType.Application.Json, ok)
+        is EnrollmentResult.Rejected -> respondRejected(HttpRules.rejectStatus(result.reason))
+        EnrollmentResult.Throttled -> respondRejected(HttpStatusCode.TooManyRequests, HttpRules.ACTIVATE_THROTTLE_RETRY_SECONDS)
+    }
+}
+
+/** A challenge for a pairing the relay does not know looks exactly like a real one (R-HTTP 4.1). */
+private fun decoyChallenge(deps: PairingHttpDeps): IssuedChallenge {
+    val id = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(18).also(deps.random::nextBytes))
+    val nonce = ByteArray(32).also(deps.random::nextBytes)
+    val expires = deps.clock.instant().truncatedTo(ChronoUnit.MILLIS).plus(PairingEngine.CHALLENGE_TTL)
+    return IssuedChallenge(id, nonce, expires)
+}
+
+/** Installs the H1 routes: challenges, create, activate, confirm. */
+fun Route.pairingRoutes(deps: PairingHttpDeps) {
+
+    post("/v1/auth/challenges") {
+        call.guarded(deps) {
+            val bytes = call.readBody() ?: return@guarded
+            val body = decode(bytes, ChallengeBody.serializer())
+            val purpose = body?.let { HttpRules.CHALLENGE_PURPOSES[it.purpose] }
+            if (body == null || purpose == null) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+            val pairingId = body.pairingId
+            val shapeOk = if (purpose == PopPurpose.PAIRING_CREATE) {
+                pairingId == null
+            } else {
+                pairingId != null && PairingEngine.validPairingId(pairingId)
+            }
+            if (!shapeOk) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+
+            val retry = deps.limits.tryAcquire(purpose, pairingId, deps.sourceOf(call))
+            if (retry > 0) {
+                call.respondRejected(HttpStatusCode.TooManyRequests, retry)
+                return@guarded
+            }
+            val open = withContext(Dispatchers.IO) { ChallengeMaintenance.countOpen(deps.connect, deps.clock.instant()) }
+            if (open >= deps.limits.openCap) {
+                call.respondRejected(HttpStatusCode.TooManyRequests, HttpRules.OPEN_CAP_RETRY_SECONDS)
+                return@guarded
+            }
+
+            val issued = withContext(Dispatchers.IO) { deps.engine.issueChallenge(purpose, pairingId) } ?: decoyChallenge(deps)
+            call.respondText(
+                jsonOf(ChallengeResponse(issued.id, Base64.getEncoder().encodeToString(issued.nonce), issued.expiresAt.toEpochMilli())),
+                ContentType.Application.Json,
+                HttpStatusCode.OK
+            )
+        }
+    }
+
+    post("/v1/pairings") {
+        call.guarded(deps) {
+            val bytes = call.readBody() ?: return@guarded
+            val b = decode(bytes, CreatePairingBody.serializer())
+            val keyset = b?.let { HttpRules.strictBase64(it.adminSigningKeyset, 1, 256) }
+            val codeHash = b?.let { HttpRules.strictBase64(it.codeHash, 32, 32) }
+            val nonce = b?.let { HttpRules.strictBase64(it.nonce, 32, 32) }
+            val pop = b?.let { HttpRules.strictProof(it.pop) }
+            if (b == null || keyset == null || codeHash == null || nonce == null || pop == null ||
+                !PairingEngine.validPairingId(b.pairingId) || !PairingEngine.validDeviceId(b.adminDeviceId) ||
+                !HttpRules.validChallengeId(b.challengeId)
+            ) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+            val admin = try {
+                PublicKeyMaterial.fromTinkKeyset(keyset)
+            } catch (e: IllegalArgumentException) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+            val result = withContext(Dispatchers.IO) {
+                deps.engine.createPairing(CreateRequest(b.pairingId, b.adminDeviceId, admin, codeHash, b.challengeId, nonce, pop))
+            }
+            call.respondResult(result, HttpStatusCode.Created) { stateJson(it, "PENDING") }
+        }
+    }
+
+    post("/v1/pairings/{id}/activate") {
+        call.guarded(deps) {
+            val pairingId = call.parameters["id"]
+            val bytes = call.readBody() ?: return@guarded
+            val b = decode(bytes, ActivateBody.serializer())
+            val code = b?.let { HttpRules.strictBase64(it.code, 16, 128) }
+            val keyset = b?.let { HttpRules.strictBase64(it.linkedSigningKeyset, 1, 256) }
+            val nonce = b?.let { HttpRules.strictBase64(it.nonce, 32, 32) }
+            val pop = b?.let { HttpRules.strictProof(it.pop) }
+            if (pairingId == null || !PairingEngine.validPairingId(pairingId) ||
+                b == null || code == null || keyset == null || nonce == null || pop == null ||
+                !PairingEngine.validDeviceId(b.linkedDeviceId) || !HttpRules.validChallengeId(b.challengeId)
+            ) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+            val linked = try {
+                PublicKeyMaterial.fromTinkKeyset(keyset)
+            } catch (e: IllegalArgumentException) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+            val source = deps.sourceOf(call)
+            val result = withContext(Dispatchers.IO) {
+                deps.engine.activate(ActivateRequest(pairingId, b.linkedDeviceId, linked, code, b.challengeId, nonce, pop, source))
+            }
+            call.respondResult(result, HttpStatusCode.OK) { stateJson(it, "AWAITING_CONFIRMATION") }
+        }
+    }
+
+    post("/v1/pairings/{id}/confirm") {
+        call.guarded(deps) {
+            val pairingId = call.parameters["id"]
+            val bytes = call.readBody() ?: return@guarded
+            val b = decode(bytes, ConfirmBody.serializer())
+            val fingerprint = b?.let { HttpRules.strictBase64(it.linkedKeyFingerprint, 32, 32) }
+            val nonce = b?.let { HttpRules.strictBase64(it.nonce, 32, 32) }
+            val pop = b?.let { HttpRules.strictProof(it.pop) }
+            if (pairingId == null || !PairingEngine.validPairingId(pairingId) ||
+                b == null || fingerprint == null || nonce == null || pop == null ||
+                !PairingEngine.validDeviceId(b.adminDeviceId) || !HttpRules.validChallengeId(b.challengeId)
+            ) {
+                call.respondRejected(HttpStatusCode.BadRequest)
+                return@guarded
+            }
+            val result = withContext(Dispatchers.IO) {
+                deps.engine.confirm(ConfirmRequest(pairingId, b.adminDeviceId, fingerprint, b.challengeId, nonce, pop))
+            }
+            call.respondResult(result, HttpStatusCode.OK) {
+                strictJson.encodeToString(PairingStatusOnlyResponse.serializer(), PairingStatusOnlyResponse("ACTIVE"))
+            }
+        }
+    }
+}
+
+/** Default source: direct peer, or `X-Forwarded-For` only behind a configured trusted proxy. */
+fun defaultSourceResolver(trusted: TrustedProxies): (ApplicationCall) -> String = { call ->
+    SourceAddress.resolve(call.request.origin.remoteAddress, call.request.headers["X-Forwarded-For"], trusted)
+}
+

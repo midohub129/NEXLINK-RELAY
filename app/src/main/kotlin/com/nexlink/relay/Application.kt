@@ -1,5 +1,9 @@
 package com.nexlink.relay
 
+import com.nexlink.relay.http.ChallengeMaintenance
+import com.nexlink.relay.http.PairingHttpDeps
+import com.nexlink.relay.http.PairingRuntime
+import com.nexlink.relay.http.pairingRoutes
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
@@ -11,7 +15,11 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @Serializable
 data class LiveResponse(val status: String, val service: String)
@@ -28,27 +36,55 @@ fun main() {
 
 /** Production entry point; also the module named in application.conf. */
 fun Application.module() {
-    relayModule(DatabaseProbes.fromEnvironment())
+    relayModule(DatabaseProbes.fromEnvironment(), PairingRuntime.fromEnvironment(System.getenv()))
 }
 
 /**
  * Installs the service with an explicit database probe so tests can control readiness.
- * Phase 1 scope: liveness and a real readiness check only. No auth or relay features yet.
+ * With [pairing] the H1 pairing routes are installed and readiness also requires a healthy schema
+ * (read-only check; the service never migrates). Without it only the health routes exist.
  */
-fun Application.relayModule(probe: DatabaseProbe) {
+fun Application.relayModule(probe: DatabaseProbe, pairing: PairingHttpDeps? = null) {
     install(ContentNegotiation) { json() }
-    monitor.subscribe(ApplicationStopped) { probe.close() }
+    monitor.subscribe(ApplicationStopped) {
+        probe.close()
+        pairing?.onStop?.invoke()
+    }
+
+    if (pairing != null && pairing.purgeEveryMinutes > 0) {
+        val purge = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "relay-challenge-purge").apply { isDaemon = true }
+        }
+        purge.scheduleWithFixedDelay({
+            try {
+                ChallengeMaintenance.purgeExpired(pairing.connect, pairing.clock.instant())
+            } catch (e: Exception) {
+                pairing.log("challenge purge failed: " + e.javaClass.simpleName)
+            }
+        }, pairing.purgeEveryMinutes, pairing.purgeEveryMinutes, TimeUnit.MINUTES)
+        monitor.subscribe(ApplicationStopped) { purge.shutdownNow() }
+    }
 
     routing {
         // Process liveness only. Never touches the database.
         get("/health/live") {
             call.respond(LiveResponse(status = "UP", service = "nexlink-relay"))
         }
-        // Ready only when the database answers. Failure details are never returned to callers.
+        // Ready only when the database answers (and, with pairing enabled, the schema is healthy).
+        // Failure details are never returned to callers.
         get("/health/ready") {
             when (probe.check()) {
-                DatabaseState.UP ->
-                    call.respond(ReadyResponse(status = "UP", database = "UP"))
+                DatabaseState.UP -> {
+                    val schemaOk = pairing == null || withContext(Dispatchers.IO) { pairing.schema.isHealthy() }
+                    if (schemaOk) {
+                        call.respond(ReadyResponse(status = "UP", database = "UP"))
+                    } else {
+                        call.respond(
+                            HttpStatusCode.ServiceUnavailable,
+                            ReadyResponse(status = "DOWN", database = "SCHEMA_MISMATCH")
+                        )
+                    }
+                }
                 DatabaseState.NOT_CONFIGURED ->
                     call.respond(
                         HttpStatusCode.ServiceUnavailable,
@@ -61,5 +97,6 @@ fun Application.relayModule(probe: DatabaseProbe) {
                     )
             }
         }
+        if (pairing != null) pairingRoutes(pairing)
     }
 }
