@@ -57,15 +57,21 @@ and the per-source limits apply to all of them together (a deployment misconfigu
 - `GET /health/ready`: `200` only when the database answers **and** the schema is healthy. A schema problem
   gives `503` with `database: SCHEMA_MISMATCH` and no detail. Pairing requests are refused (`503`) in that state.
 - Schema health (checked at startup and re-checked at most every 60 s, read-only): the Flyway history is readable;
-  no failed, pending, unknown-to-the-code, checksum-mismatching or out-of-order migration; the core tables exist.
+  no failed, pending, unknown-to-the-code or checksum-mismatching migration; the recorded versions, ordered numerically, have
+  no missing whole number between the smallest and the largest (S6; a gap such as 1,3 is refused; the starting version, decimal
+  versions and installation order are not part of the rule); the core tables exist.
   The table check is partial drift detection only. Constraints and triggers are covered by the migration step and the schema tests.
 
 ## Abuse limits (initial values, tunable by measurement)
 Challenge issuance, 10-minute sliding window: L1 60 per source (create + activate), L2 90 per source and pairing
 (confirm), L3 150 per pairing across sources, L4 600 per source, L5 5000 open challenges. Exceeding any gives `429` with `Retry-After`.
-Counters are in memory (single relay instance). Wrong enrollment codes are throttled by the engine (10 per pairing,
+L1-L4 counters are in memory (single relay instance). L5 is decided in the database: the room check and the
+issuance run while a transaction-scoped PostgreSQL advisory lock is held (lock timeout 3 s), so the cap holds under concurrency
+and across several relay instances on one database. Nothing is reserved: capacity is used only by a committed challenge row,
+and a consumed or expired challenge frees it at once (purging is housekeeping). Wrong enrollment codes are throttled by the engine (10 per pairing,
 30 per source per 10 minutes); its `Retry-After` is the window length (600 s) because the engine does not expose the exact time.
-Expired challenges are purged every 5 minutes, in batches of 1000, once they are 10 minutes past expiry.
+Request bodies are limited to 8 KiB while they are read (also without `Content-Length`, e.g. chunked); a larger body gets
+`400` and the rest is not read. Duplicate JSON keys are refused with `400`. Expired challenges are purged every 5 minutes, in batches of 1000, once they are 10 minutes past expiry.
 
 ## Local run
 1. Copy `.env.example` to `.env` and set a strong random password.

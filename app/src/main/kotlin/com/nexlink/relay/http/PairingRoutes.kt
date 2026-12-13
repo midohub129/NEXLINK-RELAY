@@ -15,11 +15,13 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.contentType
-import io.ktor.server.request.receive
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.post
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
@@ -92,6 +94,9 @@ class PairingHttpDeps(
     val purgeEveryMinutes: Long = 5,
     val onStop: () -> Unit = {}
 ) {
+    /** L5, decided atomically in the database (see [OpenChallengeGate]). */
+    val gate = OpenChallengeGate(connect, clock, limits.openCap)
+
     companion object {
         private val logger = LoggerFactory.getLogger("com.nexlink.relay.http")
         val DEFAULT_LOG: (String) -> Unit = { logger.warn(it) }
@@ -132,6 +137,21 @@ object HttpRules {
         return bytes
     }
 
+    /**
+     * Reads at most [max] bytes from the request stream and stops at the first byte beyond it, so an oversized or
+     * chunked body is never buffered whole. Returns null when the body is larger than [max].
+     */
+    suspend fun readLimited(channel: ByteReadChannel, max: Int): ByteArray? {
+        val buf = ByteArray(max + 1)
+        var n = 0
+        while (n < buf.size) {
+            val r = channel.readAvailable(buf, n, buf.size - n)
+            if (r < 0) break
+            n += r
+        }
+        return if (n > max) null else buf.copyOf(n)
+    }
+
     /** A proof is a 64-byte Ed25519 signature or the 69-byte Tink TINK form. */
     fun strictProof(text: String): ByteArray? {
         val b = strictBase64(text, 64, 69) ?: return null
@@ -165,8 +185,9 @@ private suspend fun ApplicationCall.readBody(): ByteArray? {
         respondRejected(HttpStatusCode.BadRequest)
         return null
     }
-    val bytes = receive<ByteArray>()
-    if (bytes.size > HttpRules.MAX_BODY_BYTES) {
+    // The limit is enforced while the stream is consumed: Content-Length above is only an early check.
+    val bytes = HttpRules.readLimited(receiveChannel(), HttpRules.MAX_BODY_BYTES)
+    if (bytes == null) {
         respondRejected(HttpStatusCode.BadRequest)
         return null
     }
@@ -174,7 +195,9 @@ private suspend fun ApplicationCall.readBody(): ByteArray? {
 }
 
 private fun <T> decode(bytes: ByteArray, serializer: kotlinx.serialization.KSerializer<T>): T? = try {
-    strictJson.decodeFromString(serializer, String(bytes, Charsets.UTF_8))
+    val text = String(bytes, Charsets.UTF_8)
+    // kotlinx.serialization silently keeps the last of two equal keys, so duplicates are refused explicitly first.
+    if (JsonDuplicateKeys.found(text)) null else strictJson.decodeFromString(serializer, text)
 } catch (e: SerializationException) {
     null
 } catch (e: IllegalArgumentException) {
@@ -255,13 +278,13 @@ fun Route.pairingRoutes(deps: PairingHttpDeps) {
                 call.respondRejected(HttpStatusCode.TooManyRequests, retry)
                 return@guarded
             }
-            val open = withContext(Dispatchers.IO) { ChallengeMaintenance.countOpen(deps.connect, deps.clock.instant()) }
-            if (open >= deps.limits.openCap) {
+            // L5: the room check and the issuance are one atomic step in the database.
+            val outcome = withContext(Dispatchers.IO) { deps.gate.issueIfRoom { deps.engine.issueChallenge(purpose, pairingId) } }
+            if (outcome !is GateOutcome.Done) {
                 call.respondRejected(HttpStatusCode.TooManyRequests, HttpRules.OPEN_CAP_RETRY_SECONDS)
                 return@guarded
             }
-
-            val issued = withContext(Dispatchers.IO) { deps.engine.issueChallenge(purpose, pairingId) } ?: decoyChallenge(deps)
+            val issued = outcome.value ?: decoyChallenge(deps)
             call.respondText(
                 jsonOf(ChallengeResponse(issued.id, Base64.getEncoder().encodeToString(issued.nonce), issued.expiresAt.toEpochMilli())),
                 ContentType.Application.Json,

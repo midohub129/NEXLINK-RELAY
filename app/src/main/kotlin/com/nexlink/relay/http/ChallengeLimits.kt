@@ -146,3 +146,81 @@ object ChallengeMaintenance {
             }
         }
 }
+
+/** Result of [OpenChallengeGate.issueIfRoom]. */
+sealed class GateOutcome<out T> {
+    /** The open-challenge cap (L5) is reached: nothing was issued. */
+    object Full : GateOutcome<Nothing>()
+
+    /** There was room and [issue] ran; [value] is whatever it returned (null when it issued nothing). */
+    class Done<T>(val value: T?) : GateOutcome<T>()
+}
+
+/**
+ * L5 (open-challenge cap) as one atomic decision: "is there room?" and "issue" happen while a PostgreSQL
+ * transaction-scoped advisory lock is held, so concurrent requests, including requests handled by other relay
+ * instances on the same database, cannot both see 4999 and both issue.
+ *
+ * - Nothing is reserved: capacity is consumed only by a committed `auth_challenges` row, so a failed
+ *   issuance leaves nothing behind and there is nothing to release.
+ * - "Open" means not consumed and not expired ([ChallengeMaintenance.countOpen]); consuming or expiring a challenge
+ *   frees capacity at once, purging is only housekeeping.
+ * - The lock is released by the end of the lock transaction (always rolled back here, it writes nothing), including when
+ *   the connection is lost. A bounded `lock_timeout` turns a stuck holder into an SQLException (503), not a hang.
+ * - Inside one instance a JVM lock admits one waiter at a time, so waiters never hold more than one pooled connection
+ *   each while [issue] needs another one.
+ */
+class OpenChallengeGate(
+    private val connect: () -> Connection,
+    private val clock: Clock,
+    val cap: Int
+) {
+    private val jvmLock = java.util.concurrent.locks.ReentrantLock()
+
+    /** Blocking. Call from a worker dispatcher. */
+    fun <T> issueIfRoom(issue: () -> T?): GateOutcome<T> {
+        jvmLock.lock()
+        try {
+            val outcome: GateOutcome<T> = connect().use { c ->
+                c.autoCommit = false
+                try {
+                    c.createStatement().use { it.execute("SET LOCAL lock_timeout = '$LOCK_TIMEOUT_MS'") }
+                    c.prepareStatement("SELECT pg_advisory_xact_lock(?)").use { ps ->
+                        ps.setLong(1, LOCK_KEY)
+                        ps.executeQuery().use { it.next() }
+                    }
+                    val open = c.prepareStatement(
+                        "SELECT count(*) FROM auth_challenges WHERE consumed_at IS NULL AND expires_at > ?"
+                    ).use { ps ->
+                        ps.setTimestamp(1, Timestamp.from(clock.instant()))
+                        ps.executeQuery().use { rs ->
+                            rs.next()
+                            rs.getInt(1)
+                        }
+                    }
+                    if (open >= cap) {
+                        GateOutcome.Full
+                    } else {
+                        val issued: T? = issue()
+                        GateOutcome.Done(issued)
+                    }
+                } finally {
+                    try {
+                        c.rollback()
+                    } finally {
+                        c.autoCommit = true
+                    }
+                }
+            }
+            return outcome
+        } finally {
+            jvmLock.unlock()
+        }
+    }
+
+    companion object {
+        /** Arbitrary constant namespace for this lock ("NXL5"). */
+        const val LOCK_KEY: Long = 0x4E584C35L
+        const val LOCK_TIMEOUT_MS = "3s"
+    }
+}

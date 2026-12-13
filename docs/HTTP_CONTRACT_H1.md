@@ -13,7 +13,7 @@ cannot recover from a lost `activate`/`confirm` response and the admin cannot le
 | `POST /v1/pairings/{id}/confirm` | admin PoP (`PAIRING_CONFIRM`) | `200` `{status:"ACTIVE"}` |
 
 Rules
-- JSON only (`415` otherwise). Body at most 8 KiB (`400`). Unknown or missing fields: `400`.
+- JSON only (`415` otherwise). Body at most 8 KiB, enforced while reading, also when there is no `Content-Length` (`400`). Unknown, missing or wrongly typed fields, and **duplicate keys** (compared after unescaping, at any depth): `400`.
 - Binary values: standard Base64 with padding, strict. `nonce` and `codeHash`, `linkedKeyFingerprint` are 32 bytes;
   `pop` is 64 or 69 bytes; `code` is 16 to 128 bytes; keysets are the Android `encodedKeyset` as is.
 - `expiresAtMillis` is an integer (milliseconds); the challenge value is the one signed inside the PoP preimage.
