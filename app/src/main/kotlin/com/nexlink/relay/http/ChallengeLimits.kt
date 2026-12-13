@@ -61,7 +61,7 @@ class SlidingWindowLimiter(private val limit: Int, private val window: Duration,
  *  L2 per (source, pairing): PAIRING_CONFIRM + PAIRING_STATUS.
  *  L3 per pairing across all sources: every pairing-bound purpose.
  *  L4 per source: every purpose.
- *  L5 (open-challenge cap) is checked against the database by the route, see [ChallengeMaintenance].
+ *  L5 (open-challenge cap) is not counted here: it is decided atomically in the database by [OpenChallengeGate].
  */
 class ChallengeLimits(
     clock: Clock,

@@ -56,10 +56,14 @@ and the per-source limits apply to all of them together (a deployment misconfigu
 - `GET /health/live`: process only.
 - `GET /health/ready`: `200` only when the database answers **and** the schema is healthy. A schema problem
   gives `503` with `database: SCHEMA_MISMATCH` and no detail. Pairing requests are refused (`503`) in that state.
-- Schema health (checked at startup and re-checked at most every 60 s, read-only): the Flyway history is readable;
+- Schema health (checked once at startup in a background thread, which never fails the startup, then re-evaluated on demand
+  at most every 60 s, read-only; there is no periodic background re-check): the Flyway history is readable;
   no failed, pending, unknown-to-the-code or checksum-mismatching migration; the recorded versions, ordered numerically, have
   no missing whole number between the smallest and the largest (S6; a gap such as 1,3 is refused; the starting version, decimal
   versions and installation order are not part of the rule); the core tables exist.
+  The service never migrates and never runs DDL; the check only reads.
+  Order of work per request: the shape of the request is checked first (415/400, no database, no schema check, no engine), then
+  the schema health (503 when unhealthy), then limits and the database. A malformed request gets 400/415 whatever the schema state.
   The table check is partial drift detection only. Constraints and triggers are covered by the migration step and the schema tests.
 
 ## Abuse limits (initial values, tunable by measurement)
@@ -79,3 +83,8 @@ Request bodies are limited to 8 KiB while they are read (also without `Content-L
 3. Apply the schema with Flyway (see above), then `./gradlew run`.
 
 Request and response shapes: `docs/HTTP_CONTRACT_H1.md`. Do not expose this service to the public internet yet.
+
+## Security notes for later review
+- Malformed requests (415/400) are answered before the schema check and before the abuse limits, so they are **not counted**
+  by L1-L4 and are not throttled by the relay itself. They cost no database access, only parsing of at most 8 KiB. Flooding
+  with them must be limited at the edge (reverse proxy / firewall) until a decision is made to count them. Not changed in H1.

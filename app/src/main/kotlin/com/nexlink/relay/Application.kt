@@ -7,6 +7,7 @@ import com.nexlink.relay.http.pairingRoutes
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationStarted
 import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
@@ -20,6 +21,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+/** Name of the background thread that runs the first schema check at startup (also used by tests). */
+const val SCHEMA_STARTUP_THREAD = "relay-schema-startup-check"
 
 @Serializable
 data class LiveResponse(val status: String, val service: String)
@@ -49,6 +53,23 @@ fun Application.relayModule(probe: DatabaseProbe, pairing: PairingHttpDeps? = nu
     monitor.subscribe(ApplicationStopped) {
         probe.close()
         pairing?.onStop?.invoke()
+    }
+
+    if (pairing != null) {
+        // R-HTTP 14.1-b: an initial schema check at startup. Read-only, off the startup path, and it never fails the
+        // startup: an unhealthy schema only means pairing requests are refused (503) until it is correct. The result is
+        // cached by the schema check, which is then re-evaluated on demand at most every 60 seconds.
+        monitor.subscribe(ApplicationStarted) {
+            Thread({
+                val healthy = try {
+                    pairing.schema.isHealthy()
+                } catch (e: Exception) {
+                    pairing.log("startup schema check failed: " + e.javaClass.simpleName)
+                    false
+                }
+                pairing.log("startup schema check: " + if (healthy) "healthy" else "NOT healthy, pairing requests are refused")
+            }, SCHEMA_STARTUP_THREAD).apply { isDaemon = true }.start()
+        }
     }
 
     if (pairing != null && pairing.purgeEveryMinutes > 0) {
