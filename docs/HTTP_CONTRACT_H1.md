@@ -11,6 +11,7 @@ cannot recover from a lost `activate`/`confirm` response and the admin cannot le
 | `POST /v1/pairings` | admin PoP (`PAIRING_CREATE`) | `201` `{status:"PENDING", expiresAtMillis}`; an equivalent repeat gives the same answer |
 | `POST /v1/pairings/{id}/activate` | code + linked PoP (`PAIRING_ACTIVATE`) | `200` `{status:"AWAITING_CONFIRMATION", expiresAtMillis}` |
 | `POST /v1/pairings/{id}/confirm` | admin PoP (`PAIRING_CONFIRM`) | `200` `{status:"ACTIVE"}` |
+| `POST /v1/pairings/{id}/status` (H2) | PoP of a member (`PAIRING_STATUS`) | `200`, see below |
 
 Rules
 - JSON only (`415` otherwise). Body at most 8 KiB, enforced while reading, also when there is no `Content-Length` (`400`). Unknown, missing or wrongly typed fields, and **duplicate keys** (compared after unescaping, at any depth): `400`.
@@ -23,8 +24,35 @@ Rules
   limits are `429` + `Retry-After`; unexpected failures are `503`/`500` with `{"error":"UNAVAILABLE"}` and nothing consumed.
 - Nothing secret is logged (code, nonce, keyset, proof).
 
-Challenge purposes accepted in H1: `PAIRING_CREATE` (no `pairingId`), `PAIRING_ACTIVATE`, `PAIRING_CONFIRM` (with `pairingId`).
+Challenge purposes accepted: `PAIRING_CREATE` (no `pairingId`), `PAIRING_ACTIVATE`, `PAIRING_CONFIRM`, `PAIRING_STATUS` (H2) (with `pairingId`).
 A challenge for an unknown pairing returns a response of the same shape as a real one.
 
 Examples: `app/src/test/resources/http/h1-contract-examples.json`, SHA-256
 `2ec71fdee9aae0b2e46bb304da1145ede56b092422a622d9475ecdcabe565374` (checked by `ContractExamplesTest`).
+
+## H2: `POST /v1/pairings/{id}/status`
+
+Request: `{"deviceId", "challengeId", "nonce", "pop"}` (all required, unknown fields refused). The PoP is for purpose
+`PAIRING_STATUS` with an empty `extra`, signed by the key the relay holds for that `deviceId` in that pairing. The client
+never sends a key or a role: both are read from the pairing's membership in the database.
+
+Response `200` (always with `Cache-Control: no-store`):
+
+| Pairing state | Admin | Linked |
+|---|---|---|
+| `PENDING` | `status`, `expiresAtMillis` | not a member yet (`401`) |
+| `AWAITING_CONFIRMATION` | `status`, `expiresAtMillis`, `linkedDeviceId`, `linkedSigningKeyset` | `status`, `expiresAtMillis` |
+| `ACTIVE`, `SUSPENDED` | `status` | `status` |
+| `EXPIRED`, `REVOKED` | `status` | `status` |
+
+- The linked key is returned to the admin only while the pairing awaits confirmation; the admin computes the fingerprint
+  itself and confirms with it. The linked side never receives any key. Fields that do not apply are omitted.
+- A member whose key was revoked (expired or revoked pairing) can read the final state, nothing else; every other
+  operation is refused. In any other state the member's key must be active.
+- Any failure to prove membership (not a member, unknown pairing, wrong purpose, challenge used, expired or for another
+  pairing, bad signature) is the same `401`. Malformed requests are `400`/`415`.
+- Each query consumes one challenge, so it counts in L2, L3 and L4 (not L1). The client interval is a recommendation, not
+  enforced: at least 10 s (admin), 30 s (linked) when both devices share one source. See `OPERATIONS.md`.
+- Recovery after a lost response: ask for the state, never repeat `activate`/`confirm` (a repeat is refused and changes
+  nothing). A lost `create` response is recovered by repeating the equivalent `create`, then `status`.
+- Not audited; no schema change. Android signing of `PAIRING_STATUS` is not yet proven against a real Android signature.

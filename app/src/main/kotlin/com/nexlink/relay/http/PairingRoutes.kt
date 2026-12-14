@@ -9,6 +9,8 @@ import com.nexlink.relay.pairing.PairingEngine
 import com.nexlink.relay.pairing.PopPurpose
 import com.nexlink.relay.pairing.PublicKeyMaterial
 import com.nexlink.relay.pairing.RejectReason
+import com.nexlink.relay.pairing.StatusRequest
+import com.nexlink.relay.pairing.StatusResult
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -73,6 +75,18 @@ class ConfirmBody(
 )
 
 @Serializable
+class StatusBody(val deviceId: String, val challengeId: String, val nonce: String, val pop: String)
+
+/** Optional fields are omitted when null (the JSON encoder does not encode default values). */
+@Serializable
+class StatusResponse(
+    val status: String,
+    val expiresAtMillis: Long? = null,
+    val linkedDeviceId: String? = null,
+    val linkedSigningKeyset: String? = null
+)
+
+@Serializable
 class ChallengeResponse(val challengeId: String, val nonce: String, val expiresAtMillis: Long)
 
 @Serializable
@@ -115,7 +129,8 @@ object HttpRules {
     val CHALLENGE_PURPOSES: Map<String, PopPurpose> = mapOf(
         "PAIRING_CREATE" to PopPurpose.PAIRING_CREATE,
         "PAIRING_ACTIVATE" to PopPurpose.PAIRING_ACTIVATE,
-        "PAIRING_CONFIRM" to PopPurpose.PAIRING_CONFIRM
+        "PAIRING_CONFIRM" to PopPurpose.PAIRING_CONFIRM,
+        "PAIRING_STATUS" to PopPurpose.PAIRING_STATUS
     )
 
     private val challengeId = Regex("^[A-Za-z0-9_-]{1,128}$")
@@ -356,8 +371,24 @@ private suspend fun ApplicationCall.shapeConfirm(): ConfirmRequest? {
     return ConfirmRequest(pairingId, b.adminDeviceId, fingerprint, b.challengeId, nonce, pop)
 }
 
+private suspend fun ApplicationCall.shapeStatus(): StatusRequest? {
+    val pairingId = parameters["id"]
+    val bytes = readBody() ?: return null
+    val b = decode(bytes, StatusBody.serializer())
+    val nonce = b?.let { HttpRules.strictBase64(it.nonce, 32, 32) }
+    val pop = b?.let { HttpRules.strictProof(it.pop) }
+    if (pairingId == null || !PairingEngine.validPairingId(pairingId) ||
+        b == null || nonce == null || pop == null ||
+        !PairingEngine.validDeviceId(b.deviceId) || !HttpRules.validChallengeId(b.challengeId)
+    ) {
+        respondRejected(HttpStatusCode.BadRequest)
+        return null
+    }
+    return StatusRequest(pairingId, b.deviceId, b.challengeId, nonce, pop)
+}
+
 /**
- * Installs the H1 routes: challenges, create, activate, confirm. Each route first checks the shape of the request
+ * Installs the H1 and H2 routes: challenges, create, activate, confirm, status. Each route first checks the shape of the request
  * ([shaped]: no database, no engine, no schema check), then runs the rest under [guarded].
  */
 fun Route.pairingRoutes(deps: PairingHttpDeps) {
@@ -398,6 +429,27 @@ fun Route.pairingRoutes(deps: PairingHttpDeps) {
         call.guarded(deps) {
             val result = withContext(Dispatchers.IO) { deps.engine.activate(req) }
             call.respondResult(result, HttpStatusCode.OK) { stateJson(it, "AWAITING_CONFIRMATION") }
+        }
+    }
+
+    post("/v1/pairings/{id}/status") {
+        val req = call.shaped(deps) { call.shapeStatus() } ?: return@post
+        call.guarded(deps) {
+            when (val result = withContext(Dispatchers.IO) { deps.engine.status(req) }) {
+                is StatusResult.Found -> {
+                    val v = result.view
+                    val body = StatusResponse(
+                        v.status,
+                        v.expiresAt?.toEpochMilli(),
+                        v.linkedDeviceId,
+                        v.linkedKeyset?.let { Base64.getEncoder().encodeToString(it) }
+                    )
+                    // The answer can carry a public key: never cached by clients or intermediaries.
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respondText(strictJson.encodeToString(StatusResponse.serializer(), body), ContentType.Application.Json, HttpStatusCode.OK)
+                }
+                is StatusResult.Rejected -> call.respondRejected(HttpRules.rejectStatus(result.reason))
+            }
         }
     }
 

@@ -9,7 +9,7 @@ JDK 21, PostgreSQL 17, and (for local use) Docker Compose.
 ## What H1 is and is not
 H1 is the **foundation of the HTTP contract**, not a production-complete pairing cycle.
 - Included: `POST /v1/auth/challenges`, `POST /v1/pairings`, `POST /v1/pairings/{id}/activate`, `POST /v1/pairings/{id}/confirm`.
-- Not included: `status` (H2, needed to recover from a lost `activate`/`confirm` response and for the admin to learn the linked key), `revoke` (H3), sessions (H4), WebSocket and messages.
+- Included in H2: `status` (recovery from a lost response; the admin learns the linked key through it). Not included: `revoke` (H3), sessions (H4), WebSocket and messages.
 - Pairing must not be offered to real users before H3 (decision D-H15).
 
 ## Database: roles and schema (the service never migrates)

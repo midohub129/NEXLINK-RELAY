@@ -58,6 +58,27 @@ sealed interface EnrollmentResult {
     data object Throttled : EnrollmentResult
 }
 
+/** Status query by a member of the pairing. The key is never sent: it is read from the pairing's own membership. */
+class StatusRequest(
+    val pairingId: String, val deviceId: String,
+    val challengeId: String, val nonce: ByteArray, val signature: ByteArray
+)
+
+/**
+ * What a member may learn. [linkedDeviceId] and [linkedKeyset] are set only for the ADMIN while the pairing awaits
+ * confirmation. [expiresAt] is set only while the pairing is waiting (PENDING / AWAITING_CONFIRMATION).
+ */
+class StatusView(
+    val status: String, val role: PairingRole, val expiresAt: Instant?,
+    val linkedDeviceId: String?, val linkedKeyset: ByteArray?
+)
+
+sealed interface StatusResult {
+    data class Found(val view: StatusView) : StatusResult
+    /** Every rejection looks the same to the outside; the reason is for tests and internal logs only. */
+    data class Rejected(val reason: RejectReason) : StatusResult
+}
+
 class CreateRequest(
     val pairingId: String, val adminDeviceId: String, val admin: PublicKeyMaterial, val codeHash: ByteArray,
     val challengeId: String, val nonce: ByteArray, val signature: ByteArray
@@ -315,6 +336,68 @@ class PairingEngine(
         beforeCommit?.invoke()
         return EnrollmentResult.Success(null)
     }
+
+    // ---- status (a member proves itself and reads the state; recovery after a lost response) -------
+
+    fun status(req: StatusRequest): StatusResult {
+        if (!validPairingId(req.pairingId) || !validDeviceId(req.deviceId)) {
+            return StatusResult.Rejected(RejectReason.MALFORMED)
+        }
+        return transaction { c -> statusTx(c, req) }
+    }
+
+    /**
+     * Same lock order as activate/confirm: challenge row, then pairing row. The nonce is consumed and committed
+     * once the challenge checks pass (like every other proof); the only other write is the time-driven lazy expiry.
+     * No other state is ever changed here.
+     */
+    private fun statusTx(c: Connection, req: StatusRequest): StatusResult {
+        val now = clock.instant().truncatedTo(ChronoUnit.MILLIS)
+        val ch = consumeChallenge(c, req.challengeId, req.nonce, PopPurpose.PAIRING_STATUS, req.pairingId, now)
+            ?: return statusRejected(RejectReason.CHALLENGE_INVALID)
+        val pairing = lockPairing(c, req.pairingId) ?: return statusRejected(RejectReason.NOT_ALLOWED)
+        val expired = expireIfDue(c, req.pairingId, pairing, now)
+        val status = if (expired) "EXPIRED" else pairing.status
+        val waiting = status == "PENDING" || status == "AWAITING_CONFIRMATION"
+        val expiresAt = if (waiting) pairing.expiresAt else null
+
+        // The member's key comes from the membership in the database, never from the request.
+        val member = c.queryOne(
+            "SELECT m.role, k.raw_public_key, k.fingerprint, k.tink_key_id, k.status " +
+                "FROM pairing_members m JOIN pairing_keys k " +
+                "ON k.pairing_id = m.pairing_id AND k.role = m.role AND k.device_id = m.device_id " +
+                "WHERE m.pairing_id = ? AND m.device_id = ? ORDER BY k.key_generation DESC LIMIT 1",
+            req.pairingId, req.deviceId
+        ) { rs -> MemberKey(PairingRole.valueOf(rs.getString(1)), rs.getBytes(2), rs.getBytes(3), rs.getLong(4), rs.getString(5)) }
+            ?: return statusRejected(RejectReason.NOT_ALLOWED)
+        // A revoked key may read the final state of its own pairing, nothing else. In every other state the key must be active.
+        val terminal = status == "EXPIRED" || status == "REVOKED"
+        if (member.keyStatus != "ACTIVE" && !terminal) return statusRejected(RejectReason.NOT_ALLOWED)
+
+        val pre = Pop.preimage(
+            PopPurpose.PAIRING_STATUS, serverId, req.pairingId, req.deviceId, member.role,
+            req.nonce, ch.expiresAt.toEpochMilli(), member.fingerprint, ByteArray(0)
+        )
+        if (!Pop.verify(member.raw, member.tinkKeyId, pre, req.signature)) return statusRejected(RejectReason.PROOF_INVALID)
+
+        var linkedDevice: String? = null
+        var linkedKeyset: ByteArray? = null
+        if (member.role == PairingRole.ADMIN && status == "AWAITING_CONFIRMATION") {
+            val other = c.queryOne(
+                "SELECT device_id, keyset_public FROM pairing_keys WHERE pairing_id = ? AND role = 'LINKED' AND status = 'ACTIVE'",
+                req.pairingId
+            ) { rs -> Pair(rs.getString(1), rs.getBytes(2)) }
+            if (other != null) {
+                linkedDevice = other.first
+                linkedKeyset = other.second
+            }
+        }
+        return StatusResult.Found(StatusView(status, member.role, expiresAt, linkedDevice, linkedKeyset))
+    }
+
+    private class MemberKey(val role: PairingRole, val raw: ByteArray, val fingerprint: ByteArray, val tinkKeyId: Long, val keyStatus: String)
+
+    private fun statusRejected(r: RejectReason): StatusResult = StatusResult.Rejected(r)
 
     // ---- shared building blocks -------------------------------------------------------------
 

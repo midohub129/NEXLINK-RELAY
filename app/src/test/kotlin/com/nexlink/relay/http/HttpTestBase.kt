@@ -237,6 +237,25 @@ abstract class HttpTestBase {
         return postJson("/v1/pairings/$pid/confirm", confirmJson(pid, admin, linkedFp, ch), source)
     }
 
+    protected fun statusJson(
+        pid: String, who: Party, role: PairingRole, ch: Challenge, signer: Party = who, deviceId: String = who.id
+    ): String {
+        val pre = Pop.preimage(PopPurpose.PAIRING_STATUS, server, pid, deviceId, role, ch.nonce, ch.expiresAtMillis, who.fp, ByteArray(0))
+        return buildJsonObject {
+            put("deviceId", deviceId)
+            put("challengeId", ch.id)
+            put("nonce", b64(ch.nonce))
+            put("pop", b64(signer.sign(pre)))
+        }.toString()
+    }
+
+    protected suspend fun ApplicationTestBuilder.statusOverHttp(
+        pid: String, who: Party, role: PairingRole, source: String? = null
+    ): HttpResponse {
+        val ch = challenge(PopPurpose.PAIRING_STATUS, pid, source)
+        return postJson("/v1/pairings/$pid/status", statusJson(pid, who, role, ch), source)
+    }
+
     // ---- database helpers ------------------------------------------------------------------------
 
     protected fun scalar(sql: String): String? = connectAs(user, password).use { c ->
