@@ -256,6 +256,34 @@ abstract class HttpTestBase {
         return postJson("/v1/pairings/$pid/status", statusJson(pid, who, role, ch), source)
     }
 
+    protected fun revokeJson(
+        pid: String, who: Party, role: PairingRole, ch: Challenge, signer: Party = who, deviceId: String = who.id
+    ): String {
+        val pre = Pop.preimage(PopPurpose.PAIRING_REVOKE, server, pid, deviceId, role, ch.nonce, ch.expiresAtMillis, who.fp, ByteArray(0))
+        return buildJsonObject {
+            put("deviceId", deviceId)
+            put("challengeId", ch.id)
+            put("nonce", b64(ch.nonce))
+            put("pop", b64(signer.sign(pre)))
+        }.toString()
+    }
+
+    protected suspend fun ApplicationTestBuilder.revokeOverHttp(
+        pid: String, who: Party, role: PairingRole, source: String? = null
+    ): HttpResponse {
+        val ch = challenge(PopPurpose.PAIRING_REVOKE, pid, source)
+        return postJson("/v1/pairings/$pid/revoke", revokeJson(pid, who, role, ch), source)
+    }
+
+    /** One transaction: the deferred cross-table invariants are checked at commit, not between statements. */
+    protected fun inOneTransaction(vararg sql: String) {
+        connectAs(user, password).use { c ->
+            c.autoCommit = false
+            c.createStatement().use { st -> sql.forEach { st.execute(it) } }
+            c.commit()
+        }
+    }
+
     // ---- database helpers ------------------------------------------------------------------------
 
     protected fun scalar(sql: String): String? = connectAs(user, password).use { c ->

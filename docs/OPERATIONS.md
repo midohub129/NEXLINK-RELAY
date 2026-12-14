@@ -9,8 +9,8 @@ JDK 21, PostgreSQL 17, and (for local use) Docker Compose.
 ## What H1 is and is not
 H1 is the **foundation of the HTTP contract**, not a production-complete pairing cycle.
 - Included: `POST /v1/auth/challenges`, `POST /v1/pairings`, `POST /v1/pairings/{id}/activate`, `POST /v1/pairings/{id}/confirm`.
-- Included in H2: `status` (recovery from a lost response; the admin learns the linked key through it). Not included: `revoke` (H3), sessions (H4), WebSocket and messages.
-- Pairing must not be offered to real users before H3 (decision D-H15).
+- Included in H2: `status` (recovery from a lost response; the admin learns the linked key through it). Included in H3: `revoke`. Not included: sessions (H4), WebSocket and messages.
+- Pairing must not be offered to real users before H3 is accepted and reviewed (decision D-H15).
 
 ## Database: roles and schema (the service never migrates)
 Two roles. The migrator owns the schema and runs DDL in a separate deployment step; the service connects
@@ -68,7 +68,7 @@ and the per-source limits apply to all of them together (a deployment misconfigu
 
 ## Abuse limits (initial values, tunable by measurement)
 Challenge issuance, 10-minute sliding window: L1 60 per source (create + activate), L2 90 per source and pairing
-(confirm), L3 150 per pairing across sources, L4 600 per source, L5 5000 open challenges. Exceeding any gives `429` with `Retry-After`.
+(confirm), L3 150 per pairing across sources, L4 600 per source, L5 5000 open challenges, L6 20 revoke challenges per source (own bucket, outside L2-L4). Exceeding any gives `429` with `Retry-After`.
 L1-L4 counters are in memory (single relay instance). L5 is decided in the database: the room check and the
 issuance run while a transaction-scoped PostgreSQL advisory lock is held (lock timeout 3 s), so the cap holds under concurrency
 and across several relay instances on one database. Nothing is reserved: capacity is used only by a committed challenge row,

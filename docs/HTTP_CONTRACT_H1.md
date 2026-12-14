@@ -12,6 +12,7 @@ cannot recover from a lost `activate`/`confirm` response and the admin cannot le
 | `POST /v1/pairings/{id}/activate` | code + linked PoP (`PAIRING_ACTIVATE`) | `200` `{status:"AWAITING_CONFIRMATION", expiresAtMillis}` |
 | `POST /v1/pairings/{id}/confirm` | admin PoP (`PAIRING_CONFIRM`) | `200` `{status:"ACTIVE"}` |
 | `POST /v1/pairings/{id}/status` (H2) | PoP of a member (`PAIRING_STATUS`) | `200`, see below |
+| `POST /v1/pairings/{id}/revoke` (H3) | PoP of a member (`PAIRING_REVOKE`) | `200` `{status:"REVOKED"}` |
 
 Rules
 - JSON only (`415` otherwise). Body at most 8 KiB, enforced while reading, also when there is no `Content-Length` (`400`). Unknown, missing or wrongly typed fields, and **duplicate keys** (compared after unescaping, at any depth): `400`.
@@ -24,7 +25,7 @@ Rules
   limits are `429` + `Retry-After`; unexpected failures are `503`/`500` with `{"error":"UNAVAILABLE"}` and nothing consumed.
 - Nothing secret is logged (code, nonce, keyset, proof).
 
-Challenge purposes accepted: `PAIRING_CREATE` (no `pairingId`), `PAIRING_ACTIVATE`, `PAIRING_CONFIRM`, `PAIRING_STATUS` (H2) (with `pairingId`).
+Challenge purposes accepted: `PAIRING_CREATE` (no `pairingId`), `PAIRING_ACTIVATE`, `PAIRING_CONFIRM`, `PAIRING_STATUS` (H2), `PAIRING_REVOKE` (H3) (with `pairingId`).
 A challenge for an unknown pairing returns a response of the same shape as a real one.
 
 Examples: `app/src/test/resources/http/h1-contract-examples.json`, SHA-256
@@ -56,3 +57,20 @@ Response `200` (always with `Cache-Control: no-store`):
 - Recovery after a lost response: ask for the state, never repeat `activate`/`confirm` (a repeat is refused and changes
   nothing). A lost `create` response is recovered by repeating the equivalent `create`, then `status`.
 - Not audited; no schema change. Android signing of `PAIRING_STATUS` is not yet proven against a real Android signature.
+
+## H3: `POST /v1/pairings/{id}/revoke`
+
+Request: the same shape as `status`: `{"deviceId", "challengeId", "nonce", "pop"}`; no reason is accepted. The PoP is for
+purpose `PAIRING_REVOKE` with an empty `extra`; the key and the role are read from the pairing's membership.
+
+- Either member may revoke while the pairing is `PENDING`, `AWAITING_CONFIRMATION`, `ACTIVE` or `SUSPENDED`, with its active key.
+  `200` `{"status":"REVOKED"}`. A compromised device can therefore also end a legitimate pairing: accepted, revocation is the safety valve.
+- One transaction: pairing to `REVOKED` (`revoked_by_role` set), all active keys to `REVOKED`, the live enrollment code invalidated,
+  the pairing's `session_pairings` grants deleted (the device sessions themselves are untouched), one `PAIRING_REVOKED` audit event.
+- A repeat on an already revoked pairing by a member (even with the now revoked key) is `200` again, without a second audit event.
+  An `EXPIRED` pairing cannot be revoked (`401`). Any failure to prove membership is the usual uniform `401`.
+- Afterwards activate, confirm and create fail (`401`), a challenge issued before the revocation is refused when used after it, and the
+  revoked keys can never be registered or used again; members can still read `REVOKED` through `status`.
+- Revoke challenges have their own limit L6 (20 per source per 10 minutes), outside L2, L3 and L4, so polling by other devices behind the
+  same source cannot starve a revocation.
+- Android signing of `PAIRING_REVOKE` is not yet proven against a real Android signature (the relay-side vector exists).

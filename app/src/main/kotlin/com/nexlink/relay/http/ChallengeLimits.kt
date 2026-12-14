@@ -61,6 +61,7 @@ class SlidingWindowLimiter(private val limit: Int, private val window: Duration,
  *  L2 per (source, pairing): PAIRING_CONFIRM + PAIRING_STATUS.
  *  L3 per pairing across all sources: every pairing-bound purpose.
  *  L4 per source: every purpose.
+ *  L6 per source: PAIRING_REVOKE only, counted nowhere else (not in L2, L3 or L4).
  *  L5 (open-challenge cap) is not counted here: it is decided atomically in the database by [OpenChallengeGate].
  */
 class ChallengeLimits(
@@ -70,18 +71,28 @@ class ChallengeLimits(
     val l3: Int = DEFAULT_L3,
     val l4: Int = DEFAULT_L4,
     val openCap: Int = DEFAULT_L5,
-    val window: Duration = DEFAULT_WINDOW
+    val window: Duration = DEFAULT_WINDOW,
+    val revokeLimit: Int = DEFAULT_REVOKE
 ) {
     private val perSourceUnbound = SlidingWindowLimiter(l1, window, clock)
     private val perSourcePairing = SlidingWindowLimiter(l2, window, clock)
     private val perPairing = SlidingWindowLimiter(l3, window, clock)
     private val perSource = SlidingWindowLimiter(l4, window, clock)
+    private val perSourceRevoke = SlidingWindowLimiter(revokeLimit, window, clock)
 
     private class Slot(val limiter: SlidingWindowLimiter, val key: String)
 
     /** Returns 0 and records the event when allowed; otherwise the Retry-After seconds and records nothing. */
     @Synchronized
     fun tryAcquire(purpose: PopPurpose, pairingId: String?, source: String): Long {
+        if (purpose == PopPurpose.PAIRING_REVOKE) {
+            // L6: its own bucket, outside L2/L3/L4, so that polling by other devices behind the same source can never
+            // starve a revocation, and a flood of revoke challenges cannot use up the budget of any other purpose.
+            val r = perSourceRevoke.retryAfterSeconds("s:$source")
+            if (r > 0) return r
+            perSourceRevoke.record("s:$source")
+            return 0
+        }
         val slots = ArrayList<Slot>(3)
         when (purpose) {
             PopPurpose.PAIRING_CREATE, PopPurpose.PAIRING_ACTIVATE -> slots.add(Slot(perSourceUnbound, "s:$source"))
@@ -106,6 +117,7 @@ class ChallengeLimits(
     fun countL2(source: String, pairingId: String): Int = perSourcePairing.count("sp:$source|$pairingId")
     fun countL3(pairingId: String): Int = perPairing.count("p:$pairingId")
     fun countL4(source: String): Int = perSource.count("s:$source")
+    fun countL6(source: String): Int = perSourceRevoke.count("s:$source")
 
     companion object {
         const val DEFAULT_L1 = 60
@@ -113,6 +125,7 @@ class ChallengeLimits(
         const val DEFAULT_L3 = 150
         const val DEFAULT_L4 = 600
         const val DEFAULT_L5 = 5000
+        const val DEFAULT_REVOKE = 20
         val DEFAULT_WINDOW: Duration = Duration.ofMinutes(10)
     }
 }

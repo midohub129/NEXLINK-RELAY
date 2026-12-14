@@ -9,6 +9,7 @@ import com.nexlink.relay.pairing.PairingEngine
 import com.nexlink.relay.pairing.PopPurpose
 import com.nexlink.relay.pairing.PublicKeyMaterial
 import com.nexlink.relay.pairing.RejectReason
+import com.nexlink.relay.pairing.RevokeRequest
 import com.nexlink.relay.pairing.StatusRequest
 import com.nexlink.relay.pairing.StatusResult
 import io.ktor.http.ContentType
@@ -130,7 +131,8 @@ object HttpRules {
         "PAIRING_CREATE" to PopPurpose.PAIRING_CREATE,
         "PAIRING_ACTIVATE" to PopPurpose.PAIRING_ACTIVATE,
         "PAIRING_CONFIRM" to PopPurpose.PAIRING_CONFIRM,
-        "PAIRING_STATUS" to PopPurpose.PAIRING_STATUS
+        "PAIRING_STATUS" to PopPurpose.PAIRING_STATUS,
+        "PAIRING_REVOKE" to PopPurpose.PAIRING_REVOKE
     )
 
     private val challengeId = Regex("^[A-Za-z0-9_-]{1,128}$")
@@ -387,8 +389,24 @@ private suspend fun ApplicationCall.shapeStatus(): StatusRequest? {
     return StatusRequest(pairingId, b.deviceId, b.challengeId, nonce, pop)
 }
 
+private suspend fun ApplicationCall.shapeRevoke(): RevokeRequest? {
+    val pairingId = parameters["id"]
+    val bytes = readBody() ?: return null
+    val b = decode(bytes, StatusBody.serializer()) // revoke has the same shape as a status query
+    val nonce = b?.let { HttpRules.strictBase64(it.nonce, 32, 32) }
+    val pop = b?.let { HttpRules.strictProof(it.pop) }
+    if (pairingId == null || !PairingEngine.validPairingId(pairingId) ||
+        b == null || nonce == null || pop == null ||
+        !PairingEngine.validDeviceId(b.deviceId) || !HttpRules.validChallengeId(b.challengeId)
+    ) {
+        respondRejected(HttpStatusCode.BadRequest)
+        return null
+    }
+    return RevokeRequest(pairingId, b.deviceId, b.challengeId, nonce, pop)
+}
+
 /**
- * Installs the H1 and H2 routes: challenges, create, activate, confirm, status. Each route first checks the shape of the request
+ * Installs the H1, H2 and H3 routes: challenges, create, activate, confirm, status, revoke. Each route first checks the shape of the request
  * ([shaped]: no database, no engine, no schema check), then runs the rest under [guarded].
  */
 fun Route.pairingRoutes(deps: PairingHttpDeps) {
@@ -449,6 +467,16 @@ fun Route.pairingRoutes(deps: PairingHttpDeps) {
                     call.respondText(strictJson.encodeToString(StatusResponse.serializer(), body), ContentType.Application.Json, HttpStatusCode.OK)
                 }
                 is StatusResult.Rejected -> call.respondRejected(HttpRules.rejectStatus(result.reason))
+            }
+        }
+    }
+
+    post("/v1/pairings/{id}/revoke") {
+        val req = call.shaped(deps) { call.shapeRevoke() } ?: return@post
+        call.guarded(deps) {
+            val result = withContext(Dispatchers.IO) { deps.engine.revoke(req) }
+            call.respondResult(result, HttpStatusCode.OK) {
+                strictJson.encodeToString(PairingStatusOnlyResponse.serializer(), PairingStatusOnlyResponse("REVOKED"))
             }
         }
     }

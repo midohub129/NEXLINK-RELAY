@@ -59,6 +59,12 @@ sealed interface EnrollmentResult {
 }
 
 /** Status query by a member of the pairing. The key is never sent: it is read from the pairing's own membership. */
+/** Revocation by a member of the pairing (same shape as a status query). */
+class RevokeRequest(
+    val pairingId: String, val deviceId: String,
+    val challengeId: String, val nonce: ByteArray, val signature: ByteArray
+)
+
 class StatusRequest(
     val pairingId: String, val deviceId: String,
     val challengeId: String, val nonce: ByteArray, val signature: ByteArray
@@ -362,14 +368,7 @@ class PairingEngine(
         val expiresAt = if (waiting) pairing.expiresAt else null
 
         // The member's key comes from the membership in the database, never from the request.
-        val member = c.queryOne(
-            "SELECT m.role, k.raw_public_key, k.fingerprint, k.tink_key_id, k.status " +
-                "FROM pairing_members m JOIN pairing_keys k " +
-                "ON k.pairing_id = m.pairing_id AND k.role = m.role AND k.device_id = m.device_id " +
-                "WHERE m.pairing_id = ? AND m.device_id = ? ORDER BY k.key_generation DESC LIMIT 1",
-            req.pairingId, req.deviceId
-        ) { rs -> MemberKey(PairingRole.valueOf(rs.getString(1)), rs.getBytes(2), rs.getBytes(3), rs.getLong(4), rs.getString(5)) }
-            ?: return statusRejected(RejectReason.NOT_ALLOWED)
+        val member = memberKey(c, req.pairingId, req.deviceId) ?: return statusRejected(RejectReason.NOT_ALLOWED)
         // A revoked key may read the final state of its own pairing, nothing else. In every other state the key must be active.
         val terminal = status == "EXPIRED" || status == "REVOKED"
         if (member.keyStatus != "ACTIVE" && !terminal) return statusRejected(RejectReason.NOT_ALLOWED)
@@ -395,9 +394,68 @@ class PairingEngine(
         return StatusResult.Found(StatusView(status, member.role, expiresAt, linkedDevice, linkedKeyset))
     }
 
+    private fun memberKey(c: Connection, pairingId: String, deviceId: String): MemberKey? = c.queryOne(
+        "SELECT m.role, k.raw_public_key, k.fingerprint, k.tink_key_id, k.status " +
+            "FROM pairing_members m JOIN pairing_keys k " +
+            "ON k.pairing_id = m.pairing_id AND k.role = m.role AND k.device_id = m.device_id " +
+            "WHERE m.pairing_id = ? AND m.device_id = ? ORDER BY k.key_generation DESC LIMIT 1",
+        pairingId, deviceId
+    ) { rs -> MemberKey(PairingRole.valueOf(rs.getString(1)), rs.getBytes(2), rs.getBytes(3), rs.getLong(4), rs.getString(5)) }
+
     private class MemberKey(val role: PairingRole, val raw: ByteArray, val fingerprint: ByteArray, val tinkKeyId: Long, val keyStatus: String)
 
     private fun statusRejected(r: RejectReason): StatusResult = StatusResult.Rejected(r)
+
+    // ---- revoke (either member ends the pairing for good) ------------------------------------------
+
+    fun revoke(req: RevokeRequest): EnrollmentResult {
+        if (!validPairingId(req.pairingId) || !validDeviceId(req.deviceId)) {
+            return EnrollmentResult.Rejected(RejectReason.MALFORMED)
+        }
+        return transaction { c -> revokeTx(c, req) }
+    }
+
+    /**
+     * Same lock order as activate/confirm/status: challenge row, then pairing row. Everything the revocation changes is one
+     * transaction: pairing, keys, live code, session grants, audit. A failed challenge or proof changes nothing except the
+     * consumed nonce (and the time-driven lazy expiry). A pairing that is already REVOKED answers a member's repeat with
+     * Replayed (no second audit event); an EXPIRED one is refused.
+     */
+    private fun revokeTx(c: Connection, req: RevokeRequest): EnrollmentResult {
+        val now = clock.instant().truncatedTo(ChronoUnit.MILLIS)
+        val ch = consumeChallenge(c, req.challengeId, req.nonce, PopPurpose.PAIRING_REVOKE, req.pairingId, now)
+            ?: return rejected(RejectReason.CHALLENGE_INVALID)
+        val pairing = lockPairing(c, req.pairingId) ?: return rejected(RejectReason.NOT_ALLOWED)
+        val status = if (expireIfDue(c, req.pairingId, pairing, now)) "EXPIRED" else pairing.status
+
+        val member = memberKey(c, req.pairingId, req.deviceId) ?: return rejected(RejectReason.NOT_ALLOWED)
+        // A revoked key may only repeat a revocation that already happened (or learn that the pairing expired).
+        val final = status == "REVOKED" || status == "EXPIRED"
+        if (member.keyStatus != "ACTIVE" && !final) return rejected(RejectReason.NOT_ALLOWED)
+        val pre = Pop.preimage(
+            PopPurpose.PAIRING_REVOKE, serverId, req.pairingId, req.deviceId, member.role,
+            req.nonce, ch.expiresAt.toEpochMilli(), member.fingerprint, ByteArray(0)
+        )
+        if (!Pop.verify(member.raw, member.tinkKeyId, pre, req.signature)) return rejected(RejectReason.PROOF_INVALID)
+
+        if (status == "REVOKED") return EnrollmentResult.Replayed(null)
+        if (status == "EXPIRED") return rejected(RejectReason.CONFLICT)
+
+        c.update(
+            "UPDATE pairings SET status = 'REVOKED', expires_at = NULL, revoked_at = ?, revoked_by_role = ?, updated_at = ? WHERE pairing_id = ?",
+            now, member.role.name, now, req.pairingId
+        )
+        c.update("UPDATE pairing_keys SET status = 'REVOKED', revoked_at = ? WHERE pairing_id = ? AND status = 'ACTIVE'", now, req.pairingId)
+        c.update(
+            "UPDATE enrollment_codes SET invalidated_at = ? WHERE pairing_id = ? " +
+                "AND consumed_at IS NULL AND superseded_at IS NULL AND invalidated_at IS NULL", now, req.pairingId
+        )
+        // The grant row is the authorisation; the device session itself belongs to the device and stays.
+        c.update("DELETE FROM session_pairings WHERE pairing_id = ?", req.pairingId)
+        audit(c, now, "PAIRING_REVOKED", req.pairingId, req.deviceId, member.role, member.fingerprint)
+        beforeCommit?.invoke()
+        return EnrollmentResult.Success(null)
+    }
 
     // ---- shared building blocks -------------------------------------------------------------
 

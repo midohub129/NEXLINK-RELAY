@@ -53,15 +53,6 @@ class PairingStatusHttpTest : HttpTestBase() {
             "coalesce((SELECT string_agg(coalesce(consumed_at::text, '-') || failed_attempts, ',' ORDER BY id) FROM enrollment_codes), '')"
     )!!
 
-    /** One transaction: the deferred cross-table invariants are checked at commit, not between statements. */
-    private fun inOneTransaction(vararg sql: String) {
-        connectAs(user, password).use { c ->
-            c.autoCommit = false
-            c.createStatement().use { st -> sql.forEach { st.execute(it) } }
-            c.commit()
-        }
-    }
-
     // ---- challenges for PAIRING_STATUS ------------------------------------------------------------
 
     @Test
