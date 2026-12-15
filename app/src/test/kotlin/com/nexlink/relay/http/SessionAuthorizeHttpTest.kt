@@ -25,6 +25,14 @@ class SessionAuthorizeHttpTest : HttpTestBase() {
         return tokenOf(r.bodyAsText())
     }
 
+    private suspend fun io.ktor.server.testing.ApplicationTestBuilder.issueFor(parties: List<Pair<String, Party>>): io.ktor.client.statement.HttpResponse {
+        val ch = sessionChallenge()
+        return postJson(
+            "/v1/sessions",
+            sessionJson(parties.first().second.id, ch, parties.map { (id, p) -> id to sessionPop(id, p, PairingRole.ADMIN, ch) })
+        )
+    }
+
     private suspend fun io.ktor.client.statement.HttpResponse.assertUniform401(label: String) {
         assertEquals(HttpStatusCode.Unauthorized, status, label)
         assertEquals(HttpRules.REJECTED_BODY, bodyAsText(), label)
@@ -51,7 +59,7 @@ class SessionAuthorizeHttpTest : HttpTestBase() {
     @Test
     fun everyAuthenticationFailureIsTheSameUniform401() = withApp(deps()) {
         val pid = enrollActive(admin, linked)
-        val second = enrollActive(admin, Party("dev-linked-auth-2"))
+        val second = enrollActive(Party(admin.id), Party("dev-linked-auth-2"))
         val token = adminToken(pid) // grant for the first pairing only
 
         access(pid, null, admin.id).assertUniform401("no Authorization header")
@@ -126,15 +134,17 @@ class SessionAuthorizeHttpTest : HttpTestBase() {
 
     @Test
     fun revokingOnePairingStopsItsAccessAtOnceAndLeavesTheOtherUntouched() = withApp(deps()) {
-        val a = enrollActive(admin, Party("dev-linked-rev-a"))
-        val b = enrollActive(admin, Party("dev-linked-rev-b"))
-        val r = issueSession(admin, listOf(a to PairingRole.ADMIN, b to PairingRole.ADMIN))
+        val adminA = Party(admin.id)
+        val adminB = Party(admin.id)
+        val a = enrollActive(adminA, Party("dev-linked-rev-a"))
+        val b = enrollActive(adminB, Party("dev-linked-rev-b"))
+        val r = issueFor(listOf(a to adminA, b to adminB))
         assertEquals(HttpStatusCode.Created, r.status)
         val token = tokenOf(r.bodyAsText())
         assertEquals(HttpStatusCode.OK, access(a, token, admin.id).status)
         assertEquals(HttpStatusCode.OK, access(b, token, admin.id).status)
 
-        assertEquals(HttpStatusCode.OK, revokeOverHttp(a, admin, PairingRole.ADMIN).status)
+        assertEquals(HttpStatusCode.OK, revokeOverHttp(a, adminA, PairingRole.ADMIN).status)
 
         access(a, token, admin.id).assertUniform401("revoked pairing")
         assertEquals(HttpStatusCode.OK, access(b, token, admin.id).status)

@@ -65,6 +65,16 @@ class SessionTransactionsTest : HttpTestBase() {
             }
         )
 
+    /** Proofs signed per pairing (a key belongs to one pairing); [signerOverride] signs every proof instead. */
+    private fun requestForMany(items: List<Pair<String, Party>>, ch: IssuedChallenge, signerOverride: Party? = null): SessionRequest =
+        SessionRequest(
+            items.first().second.id, ch.id, ch.nonce,
+            items.map { (id, who) ->
+                val pre = Pop.preimage(PopPurpose.SESSION, server, id, who.id, PairingRole.ADMIN, ch.nonce, ch.expiresAt.toEpochMilli(), who.fp, ByteArray(0))
+                SessionProof(id, (signerOverride ?: who).sign(pre))
+            }
+        )
+
     private fun revokeRequest(eng: com.nexlink.relay.pairing.PairingEngine, pid: String, who: Party, role: PairingRole): RevokeRequest {
         val ch = checkNotNull(eng.issueChallenge(PopPurpose.PAIRING_REVOKE, pid))
         val pre = Pop.preimage(PopPurpose.PAIRING_REVOKE, server, pid, who.id, role, ch.nonce, ch.expiresAt.toEpochMilli(), who.fp, ByteArray(0))
@@ -147,11 +157,13 @@ class SessionTransactionsTest : HttpTestBase() {
 
     @Test
     fun aFailureBeforeTheSecondCommitRollsBackSessionAndGrantsButTheChallengeStaysBurnt() = withApp(deps(sessions = hooked())) {
-        val p1 = enrollActive(admin, Party("dev-linked-tx-a"))
-        val p2 = enrollActive(admin, Party("dev-linked-tx-b"))
+        val a1 = Party(admin.id)
+        val a2 = Party(admin.id)
+        val p1 = enrollActive(a1, Party("dev-linked-tx-a"))
+        val p2 = enrollActive(a2, Party("dev-linked-tx-b"))
         beforeIssueHook = { throw IllegalStateException("boom before commit") }
         val ch = sessionChallenge()
-        val body = sessionJson(admin.id, ch, listOf(p1 to sessionPop(p1, admin, PairingRole.ADMIN, ch), p2 to sessionPop(p2, admin, PairingRole.ADMIN, ch)))
+        val body = sessionJson(admin.id, ch, listOf(p1 to sessionPop(p1, a1, PairingRole.ADMIN, ch), p2 to sessionPop(p2, a2, PairingRole.ADMIN, ch)))
         val r = postJson("/v1/sessions", body)
         assertEquals(HttpStatusCode.InternalServerError, r.status)
         assertEquals(HttpRules.UNAVAILABLE_BODY, r.bodyAsText())
@@ -197,14 +209,16 @@ class SessionTransactionsTest : HttpTestBase() {
 
     @Test
     fun validAndInvalidRequestsOnOneChallengeNeverLeaveAPartialSession() = withApp(deps()) {
-        val p1 = enrollActive(admin, Party("dev-linked-cc-a"))
-        val p2 = enrollActive(admin, Party("dev-linked-cc-b"))
+        val a1 = Party(admin.id)
+        val a2 = Party(admin.id)
+        val p1 = enrollActive(a1, Party("dev-linked-cc-a"))
+        val p2 = enrollActive(a2, Party("dev-linked-cc-b"))
         val eng = engine()
         val sessions = PairingSessions({ connect() }, server, clock, SecureRandom())
         val forger = Party("forger-tx")
         val ch = sessionChallengeDirect(eng)
-        val good = requestFor(admin, PairingRole.ADMIN, listOf(p1, p2), ch)
-        val bad = requestFor(admin, PairingRole.ADMIN, listOf(p1, p2), ch, signer = forger)
+        val good = requestForMany(listOf(p1 to a1, p2 to a2), ch)
+        val bad = requestForMany(listOf(p1 to a1, p2 to a2), ch, signerOverride = forger)
         val results = parallel(List(8) { i -> { sessions.issue(if (i % 2 == 0) good else bad) } })
         val issued = results.count { it is SessionIssueResult.Issued }
         assertTrue(issued <= 1, "at most one winner")
@@ -230,9 +244,10 @@ class SessionTransactionsTest : HttpTestBase() {
         val eng = engine()
         val sessions = PairingSessions({ connect() }, server, clock, SecureRandom())
         repeat(8) {
-            val pid = enrollActive(admin, Party("dev-linked-race-$it"))
-            val issue = requestFor(admin, PairingRole.ADMIN, listOf(pid), sessionChallengeDirect(eng))
-            val revoke = revokeRequest(eng, pid, admin, PairingRole.ADMIN)
+            val a = Party(admin.id)
+            val pid = enrollActive(a, Party("dev-linked-race-$it"))
+            val issue = requestFor(a, PairingRole.ADMIN, listOf(pid), sessionChallengeDirect(eng))
+            val revoke = revokeRequest(eng, pid, a, PairingRole.ADMIN)
             val results = parallel(listOf<() -> Any>({ sessions.issue(issue) }, { eng.revoke(revoke) }))
             assertTrue(results[1] is EnrollmentResult.Success, "revoke must succeed: ${results[1]}")
             assertEquals("REVOKED", pairingStatus(pid))
@@ -247,14 +262,15 @@ class SessionTransactionsTest : HttpTestBase() {
         val eng = engine()
         val sessions = PairingSessions({ connect() }, server, clock, SecureRandom())
         repeat(8) {
+            val a = Party(admin.id)
             val l = Party("dev-linked-conf-$it")
             val pid = pid()
             val code = newCode()
-            assertEquals(HttpStatusCode.Created, createOverHttp(admin, pid, code).status)
-            assertEquals(HttpStatusCode.OK, activateOverHttp(pid, l, admin, code).status)
+            assertEquals(HttpStatusCode.Created, createOverHttp(a, pid, code).status)
+            assertEquals(HttpStatusCode.OK, activateOverHttp(pid, l, a, code).status)
             val ch = checkNotNull(eng.issueChallenge(PopPurpose.PAIRING_CONFIRM, pid))
-            val pre = Pop.preimage(PopPurpose.PAIRING_CONFIRM, server, pid, admin.id, PairingRole.ADMIN, ch.nonce, ch.expiresAt.toEpochMilli(), admin.fp, l.fp)
-            val confirm = ConfirmRequest(pid, admin.id, l.fp, ch.id, ch.nonce, admin.sign(pre))
+            val pre = Pop.preimage(PopPurpose.PAIRING_CONFIRM, server, pid, a.id, PairingRole.ADMIN, ch.nonce, ch.expiresAt.toEpochMilli(), a.fp, l.fp)
+            val confirm = ConfirmRequest(pid, a.id, l.fp, ch.id, ch.nonce, a.sign(pre))
             val issue = requestFor(l, PairingRole.LINKED, listOf(pid), sessionChallengeDirect(eng))
             val results = parallel(listOf<() -> Any>({ sessions.issue(issue) }, { eng.confirm(confirm) }))
             assertTrue(results[1] is EnrollmentResult.Success, "confirm must succeed: ${results[1]}")

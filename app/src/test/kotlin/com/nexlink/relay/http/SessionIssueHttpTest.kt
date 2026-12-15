@@ -21,6 +21,14 @@ class SessionIssueHttpTest : HttpTestBase() {
     private fun sha256Hex(s: String) =
         MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
+    /** One session request whose proofs are signed per pairing: a key belongs to one pairing, the device id is shared. */
+    private suspend fun io.ktor.server.testing.ApplicationTestBuilder.issueFor(
+        parties: List<Pair<String, Party>>, role: PairingRole = PairingRole.ADMIN
+    ): io.ktor.client.statement.HttpResponse {
+        val ch = sessionChallenge()
+        return postJson("/v1/sessions", sessionJson(parties.first().second.id, ch, parties.map { (id, p) -> id to sessionPop(id, p, role, ch) }))
+    }
+
     private fun sessions() = scalar("SELECT count(*) FROM device_sessions")
     private fun grants() = scalar("SELECT count(*) FROM session_pairings")
     private fun consumed(id: String) = scalar("SELECT count(*) FROM auth_challenges WHERE id='$id' AND consumed_at IS NOT NULL")
@@ -61,9 +69,11 @@ class SessionIssueHttpTest : HttpTestBase() {
 
     @Test
     fun oneSessionCanCoverSeveralPairings() = withApp(deps()) {
-        val p1 = enrollActive(admin, Party("dev-linked-m1"))
-        val p2 = enrollActive(admin, Party("dev-linked-m2"))
-        val r = issueSession(admin, listOf(p1 to PairingRole.ADMIN, p2 to PairingRole.ADMIN))
+        val a1 = Party(admin.id)
+        val a2 = Party(admin.id)
+        val p1 = enrollActive(a1, Party("dev-linked-m1"))
+        val p2 = enrollActive(a2, Party("dev-linked-m2"))
+        val r = issueFor(listOf(p1 to a1, p2 to a2))
         assertEquals(HttpStatusCode.Created, r.status)
         assertEquals(setOf(p1, p2), parse(r.bodyAsText())["grants"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet())
         assertEquals("1", sessions())
@@ -80,15 +90,18 @@ class SessionIssueHttpTest : HttpTestBase() {
 
     @Test
     fun oneBadProofOfThreeRejectsEverythingAndTheChallengeStaysBurnt() = withApp(deps()) {
-        val p1 = enrollActive(admin, Party("dev-linked-b1"))
-        val p2 = enrollActive(admin, Party("dev-linked-b2"))
-        val p3 = enrollActive(admin, Party("dev-linked-b3"))
+        val a1 = Party(admin.id)
+        val a2 = Party(admin.id)
+        val a3 = Party(admin.id)
+        val p1 = enrollActive(a1, Party("dev-linked-b1"))
+        val p2 = enrollActive(a2, Party("dev-linked-b2"))
+        val p3 = enrollActive(a3, Party("dev-linked-b3"))
         val forger = Party("forger-sess")
         val ch = sessionChallenge()
         val bad = listOf(
-            p1 to sessionPop(p1, admin, PairingRole.ADMIN, ch),
-            p2 to sessionPop(p2, admin, PairingRole.ADMIN, ch),
-            p3 to sessionPop(p3, admin, PairingRole.ADMIN, ch, signer = forger)
+            p1 to sessionPop(p1, a1, PairingRole.ADMIN, ch),
+            p2 to sessionPop(p2, a2, PairingRole.ADMIN, ch),
+            p3 to sessionPop(p3, a3, PairingRole.ADMIN, ch, signer = forger)
         )
         val r = postJson("/v1/sessions", sessionJson(admin.id, ch, bad))
         assertEquals(HttpStatusCode.Unauthorized, r.status)
@@ -97,43 +110,52 @@ class SessionIssueHttpTest : HttpTestBase() {
         assertEquals("0", grants())
         assertEquals("1", consumed(ch.id))
         // the very same challenge with a corrected set is refused too
-        val good = listOf(p1, p2, p3).map { it to sessionPop(it, admin, PairingRole.ADMIN, ch) }
+        val good = listOf(p1 to a1, p2 to a2, p3 to a3).map { (id, party) -> id to sessionPop(id, party, PairingRole.ADMIN, ch) }
         assertEquals(HttpStatusCode.Unauthorized, postJson("/v1/sessions", sessionJson(admin.id, ch, good)).status)
         assertEquals("0", sessions())
     }
 
     @Test
     fun aPairingThatIsNotActiveIsRefusedWithTheSame401() = withApp(deps()) {
-        val activeOne = enrollActive(admin, Party("dev-linked-na0"))
+        val aActive = Party(admin.id)
+        val aPending = Party(admin.id)
+        val aAwaiting = Party(admin.id)
+        val aRevoked = Party(admin.id)
+        val aSuspended = Party(admin.id)
+        val aExpired = Party(admin.id)
+        val activeOne = enrollActive(aActive, Party("dev-linked-na0"))
         // PENDING
         val pending = pid()
-        assertEquals(HttpStatusCode.Created, createOverHttp(admin, pending, newCode()).status)
+        assertEquals(HttpStatusCode.Created, createOverHttp(aPending, pending, newCode()).status)
         // AWAITING_CONFIRMATION
         val awaiting = pid()
         val code = newCode()
         val linked = Party("dev-linked-na1")
-        assertEquals(HttpStatusCode.Created, createOverHttp(admin, awaiting, code).status)
-        assertEquals(HttpStatusCode.OK, activateOverHttp(awaiting, linked, admin, code).status)
+        assertEquals(HttpStatusCode.Created, createOverHttp(aAwaiting, awaiting, code).status)
+        assertEquals(HttpStatusCode.OK, activateOverHttp(awaiting, linked, aAwaiting, code).status)
         // REVOKED
-        val revoked = enrollActive(admin, Party("dev-linked-na2"))
-        assertEquals(HttpStatusCode.OK, revokeOverHttp(revoked, admin, PairingRole.ADMIN).status)
+        val revoked = enrollActive(aRevoked, Party("dev-linked-na2"))
+        assertEquals(HttpStatusCode.OK, revokeOverHttp(revoked, aRevoked, PairingRole.ADMIN).status)
         // SUSPENDED
-        val suspended = enrollActive(admin, Party("dev-linked-na3"))
+        val suspended = enrollActive(aSuspended, Party("dev-linked-na3"))
         inOneTransaction("UPDATE pairings SET status = 'SUSPENDED', updated_at = now() WHERE pairing_id = '$suspended'")
         // EXPIRED (a waiting pairing past its deadline, then touched by a status query)
         val expired = pid()
-        assertEquals(HttpStatusCode.Created, createOverHttp(admin, expired, newCode()).status)
+        assertEquals(HttpStatusCode.Created, createOverHttp(aExpired, expired, newCode()).status)
         clock.now = clock.now.plusSeconds(11 * 60L)
-        assertEquals("EXPIRED", parse(statusOverHttp(expired, admin, PairingRole.ADMIN).bodyAsText())["status"]!!.jsonPrimitive.content)
+        assertEquals("EXPIRED", parse(statusOverHttp(expired, aExpired, PairingRole.ADMIN).bodyAsText())["status"]!!.jsonPrimitive.content)
         clock.now = clock.now.minusSeconds(11 * 60L)
 
-        for ((label, id) in listOf("pending" to pending, "awaiting" to awaiting, "revoked" to revoked, "suspended" to suspended, "expired" to expired)) {
-            val r = issueSession(admin, listOf(id to PairingRole.ADMIN))
+        for ((label, idAndParty) in listOf(
+            "pending" to (pending to aPending), "awaiting" to (awaiting to aAwaiting), "revoked" to (revoked to aRevoked),
+            "suspended" to (suspended to aSuspended), "expired" to (expired to aExpired)
+        )) {
+            val r = issueFor(listOf(idAndParty))
             assertEquals(HttpStatusCode.Unauthorized, r.status, label)
             assertEquals(HttpRules.REJECTED_BODY, r.bodyAsText(), label)
         }
         // an active pairing next to a non-active one: the whole request fails
-        assertEquals(HttpStatusCode.Unauthorized, issueSession(admin, listOf(activeOne to PairingRole.ADMIN, suspended to PairingRole.ADMIN)).status)
+        assertEquals(HttpStatusCode.Unauthorized, issueFor(listOf(activeOne to aActive, suspended to aSuspended)).status)
         assertEquals("0", sessions())
         assertEquals("0", grants())
     }
@@ -142,7 +164,7 @@ class SessionIssueHttpTest : HttpTestBase() {
     fun everyKindOfWrongProofIsTheSameUniform401() = withApp(deps()) {
         val linked = Party("dev-linked-w1")
         val pid = enrollActive(admin, linked)
-        val other = enrollActive(admin, Party("dev-linked-w2"))
+        val other = enrollActive(Party(admin.id), Party("dev-linked-w2"))
         val stranger = Party("stranger-sess")
         val bodies = mutableListOf<Pair<String, String>>()
 
@@ -243,8 +265,11 @@ class SessionIssueHttpTest : HttpTestBase() {
 
     @Test
     fun eightProofsAreAccepted() = withApp(deps()) {
-        val ids = (1..8).map { enrollActive(admin, Party("dev-linked-e$it")) }
-        val r = issueSession(admin, ids.map { it to PairingRole.ADMIN })
+        val items = (1..8).map { i ->
+            val a = Party(admin.id)
+            enrollActive(a, Party("dev-linked-e$i")) to a
+        }
+        val r = issueFor(items)
         assertEquals(HttpStatusCode.Created, r.status)
         assertEquals("8", grants())
     }

@@ -58,7 +58,7 @@ class SessionLimitsTest : HttpTestBase() {
         assertEquals(600, n)
         assertEquals(0L, limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.5"))
         // exhaust L7: L4 and the other purposes are untouched
-        repeat(119) { limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.6") }
+        repeat(120) { assertEquals(0L, limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.6")) }
         assertTrue(limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.6") > 0)
         assertEquals(0, limits.countL4("10.7.0.6"))
         assertEquals(0L, limits.tryAcquire(PopPurpose.PAIRING_CREATE, null, "10.7.0.6"))
@@ -72,7 +72,7 @@ class SessionLimitsTest : HttpTestBase() {
         repeat(20) { assertEquals(0L, limits.tryAcquire(PopPurpose.PAIRING_REVOKE, pairing, "10.7.0.7")) }
         assertTrue(limits.tryAcquire(PopPurpose.PAIRING_REVOKE, pairing, "10.7.0.7") > 0)
         assertEquals(0L, limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.7"))
-        repeat(119) { limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.8") }
+        repeat(120) { assertEquals(0L, limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.8")) }
         assertTrue(limits.tryAcquire(PopPurpose.SESSION, null, "10.7.0.8") > 0)
         assertEquals(0L, limits.tryAcquire(PopPurpose.PAIRING_REVOKE, pairing, "10.7.0.8"))
     }
