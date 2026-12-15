@@ -68,14 +68,40 @@ and the per-source limits apply to all of them together (a deployment misconfigu
 
 ## Abuse limits (initial values, tunable by measurement)
 Challenge issuance, 10-minute sliding window: L1 60 per source (create + activate), L2 90 per source and pairing
-(confirm), L3 150 per pairing across sources, L4 600 per source, L5 5000 open challenges, L6 20 revoke challenges per source (own bucket, outside L2-L4). Exceeding any gives `429` with `Retry-After`.
-L1-L4 counters are in memory (single relay instance). L5 is decided in the database: the room check and the
+(confirm), L3 150 per pairing across sources, L4 600 per source, L5 5000 open challenges, L6 20 revoke challenges per source (own bucket, outside L2-L4), L7 120 session challenges per source (own bucket, outside L1-L4 and L6; a session renewal is never starved by pairing traffic behind the same NAT). Exceeding any gives `429` with `Retry-After`.
+L1-L4, L6 and L7 counters are in memory (single relay instance). L5 is decided in the database: the room check and the
 issuance run while a transaction-scoped PostgreSQL advisory lock is held (lock timeout 3 s), so the cap holds under concurrency
 and across several relay instances on one database. Nothing is reserved: capacity is used only by a committed challenge row,
 and a consumed or expired challenge frees it at once (purging is housekeeping). Wrong enrollment codes are throttled by the engine (10 per pairing,
 30 per source per 10 minutes); its `Retry-After` is the window length (600 s) because the engine does not expose the exact time.
 Request bodies are limited to 8 KiB while they are read (also without `Content-Length`, e.g. chunked); a larger body gets
 `400` and the rest is not read. Duplicate JSON keys are refused with `400`. Expired challenges are purged every 5 minutes, in batches of 1000, once they are 10 minutes past expiry.
+
+## H4: sessions (per-pairing grants)
+- `POST /v1/sessions` turns one `SESSION` challenge plus one proof of possession per pairing (1 to 8) into one opaque Bearer token
+  (32 random bytes). Only the SHA-256 of the token is stored (`device_sessions.token_hash`); the raw token is returned once, with
+  `Cache-Control: no-store`, and is never logged. `GET /v1/pairings/{id}/access` answers `200 {"role":"ADMIN"|"LINKED"}` or the uniform `401`.
+- Time: `issued_at` and `expires_at` (15 minutes) are written with the **database** clock in the issuing transaction, and a session is
+  compared with the database `now()`. The 60 s challenge validity and the pairing deadlines stay on the application clock. Keep the database
+  clock sane (NTP); an application/database skew does not change a session's lifetime, only how the 60 s challenge window is judged.
+- Authorisation is **one SQL statement per request, no cache**: session not revoked, not expired, same device as the header, a grant for the
+  pairing, pairing `ACTIVE`, granted key `ACTIVE`; the role is read from the membership. Revoking a pairing (H3) deletes its grants and revokes
+  its keys in one transaction, so the next request for that pairing fails at once; the same session keeps its grants for other pairings.
+- Issuing is two transactions: (1) consume the challenge and COMMIT; (2) lock the pairing rows `FOR SHARE` in ascending id order, verify every
+  proof against the member key stored in the database, write the session and its grants, COMMIT. All or nothing: one bad proof, a non-active
+  pairing or any failure leaves no session and no grant, **and the challenge stays consumed** (unlike the other operations, an exception in
+  transaction 2 also leaves it consumed). The client asks for a fresh challenge.
+- **Unknown COMMIT outcome:** if sending or acknowledging the COMMIT of transaction 1 fails, the challenge may or may not be consumed. The relay
+  does not start transaction 2, does not read the challenge again and does not retry; the answer is `503 {"error":"UNAVAILABLE"}` and the client
+  must request a new challenge. Cancellation is always rethrown; only `Exception` (not `Throwable`) is converted.
+- The proof preimage uses the server id derived from `RELAY_PUBLIC_ORIGIN` by `ServerId.normalize`, the same normalisation the pairing engine applies
+  to the same raw value (`PairingHttpDeps.serverOrigin`); there is no second source of configuration.
+- Known limits (accepted for H4): no refresh token and no logout; **no revocation of an individual session** (a stolen token stays valid until
+  it expires unless the pairing is revoked); `device_sessions` rows are never purged, there is no index on `device_id` and no cap on live sessions
+  (a schema decision deferred, tied to R3); a lost issue response leaves an extra session that expires by itself; protected routes have no
+  per-request rate limit; revocation does not cut a connection that is already open (no WebSocket yet: it must re-check the grant per frame).
+- Legacy: `SessionService`, `InMemorySessionStore`, `DeviceDirectory` and `RequestAuthenticator` (with their 18 tests) are **legacy and unused** by
+  the HTTP routes. They are unchanged and not marked in code; new work must use `PairingSessions`.
 
 ## Local run
 1. Copy `.env.example` to `.env` and set a strong random password.

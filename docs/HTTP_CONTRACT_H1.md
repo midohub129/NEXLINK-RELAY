@@ -74,3 +74,26 @@ purpose `PAIRING_REVOKE` with an empty `extra`; the key and the role are read fr
 - Revoke challenges have their own limit L6 (20 per source per 10 minutes), outside L2, L3 and L4, so polling by other devices behind the
   same source cannot starve a revocation.
 - Android signing of `PAIRING_REVOKE` is not yet proven against a real Android signature (the relay-side vector exists).
+
+## H4: sessions
+
+### `POST /v1/auth/challenges` with `{"purpose":"SESSION"}`
+No `pairingId` (a body with one is `400`). Counted only in L7: 120 per source per 10 minutes, then `429` with `Retry-After`.
+
+### `POST /v1/sessions`
+Request: `{"deviceId","challengeId","nonce","proofs":[{"pairingId","pop"}]}`; `nonce` Base64 of 32 bytes, `pop` Base64 of a 64-byte or 69-byte
+(Tink) Ed25519 signature; 1 to 8 proofs, distinct pairing ids; unknown fields refused. Each proof is for purpose `SESSION` over
+`Pop.preimage(SESSION, serverId, pairingId, deviceId, role, nonce, challengeExpiryMillis, fingerprint, extra = empty)`; the role and the key are read from the membership
+in the database and the nonce is shared by all proofs.
+
+- `201` `{"token","tokenType":"Bearer","expiresAtMillis","grants":[pairingId...]}` with `Cache-Control: no-store`. `expiresAtMillis` is the database expiry (15 minutes).
+- Every refusal is the uniform `401 {"error":"REQUEST_REJECTED"}`: unknown/used/expired/wrong challenge or nonce, a pairing that is not `ACTIVE`,
+  a non-member, a wrong role, key, purpose, pairing or origin, a bad proof. All-or-nothing: one bad proof of several means no session and no grant.
+- A refused request still consumes its challenge (a wrong nonce or an invalid challenge consumes nothing). Shape errors are `400`/`415`, before any database access.
+- `503 {"error":"UNAVAILABLE"}` also covers an unknown COMMIT outcome of the challenge: ask for a new challenge. See `OPERATIONS.md`.
+
+### `GET /v1/pairings/{id}/access`
+Headers: `Authorization: Bearer <token>` and `X-NEXLINK-Device-Id: <deviceId>`. `200` `{"role":"ADMIN"|"LINKED"}` (`Cache-Control: no-store`) when the
+session is valid for that device and holds a grant for the pairing while it is `ACTIVE` with an `ACTIVE` key; otherwise the uniform `401`
+(missing/malformed header, unknown or expired or revoked session, other device, no grant, revoked or suspended pairing). An invalid pairing id in the path is `400`.
+Android signing of `SESSION` is not yet proven against a real Android signature (the relay-side vector exists).

@@ -62,6 +62,7 @@ class SlidingWindowLimiter(private val limit: Int, private val window: Duration,
  *  L3 per pairing across all sources: every pairing-bound purpose.
  *  L4 per source: every purpose.
  *  L6 per source: PAIRING_REVOKE only, counted nowhere else (not in L2, L3 or L4).
+ *  L7 per source: SESSION only, counted nowhere else (not in L1-L4 or L6).
  *  L5 (open-challenge cap) is not counted here: it is decided atomically in the database by [OpenChallengeGate].
  */
 class ChallengeLimits(
@@ -72,13 +73,15 @@ class ChallengeLimits(
     val l4: Int = DEFAULT_L4,
     val openCap: Int = DEFAULT_L5,
     val window: Duration = DEFAULT_WINDOW,
-    val revokeLimit: Int = DEFAULT_REVOKE
+    val revokeLimit: Int = DEFAULT_REVOKE,
+    val sessionLimit: Int = DEFAULT_SESSION
 ) {
     private val perSourceUnbound = SlidingWindowLimiter(l1, window, clock)
     private val perSourcePairing = SlidingWindowLimiter(l2, window, clock)
     private val perPairing = SlidingWindowLimiter(l3, window, clock)
     private val perSource = SlidingWindowLimiter(l4, window, clock)
     private val perSourceRevoke = SlidingWindowLimiter(revokeLimit, window, clock)
+    private val perSourceSession = SlidingWindowLimiter(sessionLimit, window, clock)
 
     private class Slot(val limiter: SlidingWindowLimiter, val key: String)
 
@@ -91,6 +94,14 @@ class ChallengeLimits(
             val r = perSourceRevoke.retryAfterSeconds("s:$source")
             if (r > 0) return r
             perSourceRevoke.record("s:$source")
+            return 0
+        }
+        if (purpose == PopPurpose.SESSION) {
+            // L7: its own bucket (session renewals), outside L1-L4 and L6: pairing traffic behind the same source cannot
+            // starve a renewal, and a flood of session challenges cannot use up the budget of any other purpose.
+            val r = perSourceSession.retryAfterSeconds("s:$source")
+            if (r > 0) return r
+            perSourceSession.record("s:$source")
             return 0
         }
         val slots = ArrayList<Slot>(3)
@@ -118,6 +129,7 @@ class ChallengeLimits(
     fun countL3(pairingId: String): Int = perPairing.count("p:$pairingId")
     fun countL4(source: String): Int = perSource.count("s:$source")
     fun countL6(source: String): Int = perSourceRevoke.count("s:$source")
+    fun countL7(source: String): Int = perSourceSession.count("s:$source")
 
     companion object {
         const val DEFAULT_L1 = 60
@@ -126,6 +138,7 @@ class ChallengeLimits(
         const val DEFAULT_L4 = 600
         const val DEFAULT_L5 = 5000
         const val DEFAULT_REVOKE = 20
+        const val DEFAULT_SESSION = 120
         val DEFAULT_WINDOW: Duration = Duration.ofMinutes(10)
     }
 }

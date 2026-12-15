@@ -52,7 +52,7 @@ class PairingHttpRejectionTest : HttpTestBase() {
         for (path in listOf("/v1/pairings/short/activate", "/v1/pairings/short/confirm")) {
             assertEquals(HttpStatusCode.BadRequest, postJson(path, "{}").status)
         }
-        assertEquals(HttpStatusCode.BadRequest, postJson("/v1/auth/challenges", "{\"purpose\":\"SESSION\"}").status)
+        assertEquals(HttpStatusCode.BadRequest, postJson("/v1/auth/challenges", "{\"purpose\":\"CODE_REISSUE\"}").status)
         assertEquals(HttpStatusCode.BadRequest, postJson("/v1/auth/challenges", "{\"purpose\":\"PAIRING_CREATE\",\"pairingId\":\"pairing-for-http-test-00001\"}").status)
         assertEquals(HttpStatusCode.BadRequest, postJson("/v1/auth/challenges", "{\"purpose\":\"PAIRING_ACTIVATE\"}").status)
 

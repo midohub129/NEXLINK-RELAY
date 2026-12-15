@@ -12,6 +12,7 @@ import com.nexlink.relay.pairing.RejectReason
 import com.nexlink.relay.pairing.RevokeRequest
 import com.nexlink.relay.pairing.StatusRequest
 import com.nexlink.relay.pairing.StatusResult
+import com.nexlink.relay.session.PairingSessions
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -107,10 +108,16 @@ class PairingHttpDeps(
     val log: (String) -> Unit = DEFAULT_LOG,
     val random: SecureRandom = SecureRandom(),
     val purgeEveryMinutes: Long = 5,
-    val onStop: () -> Unit = {}
+    val onStop: () -> Unit = {},
+    /** The raw relay origin the engine was built with; normalised by the same [ServerId.normalize] inside the sessions. */
+    val serverOrigin: String,
+    sessionsOverride: PairingSessions? = null
 ) {
     /** L5, decided atomically in the database (see [OpenChallengeGate]). */
     val gate = OpenChallengeGate(connect, clock, limits.openCap)
+
+    /** H4: session grants (issue and per-request authorisation). */
+    val sessions: PairingSessions = sessionsOverride ?: PairingSessions(connect, serverOrigin, clock, random)
 
     companion object {
         private val logger = LoggerFactory.getLogger("com.nexlink.relay.http")
@@ -132,7 +139,8 @@ object HttpRules {
         "PAIRING_ACTIVATE" to PopPurpose.PAIRING_ACTIVATE,
         "PAIRING_CONFIRM" to PopPurpose.PAIRING_CONFIRM,
         "PAIRING_STATUS" to PopPurpose.PAIRING_STATUS,
-        "PAIRING_REVOKE" to PopPurpose.PAIRING_REVOKE
+        "PAIRING_REVOKE" to PopPurpose.PAIRING_REVOKE,
+        "SESSION" to PopPurpose.SESSION
     )
 
     private val challengeId = Regex("^[A-Za-z0-9_-]{1,128}$")
@@ -180,19 +188,19 @@ object HttpRules {
         if (reason == RejectReason.MALFORMED) HttpStatusCode.BadRequest else HttpStatusCode.Unauthorized
 }
 
-private val strictJson = Json { ignoreUnknownKeys = false; isLenient = false }
+internal val strictJson = Json { ignoreUnknownKeys = false; isLenient = false }
 
-private suspend fun ApplicationCall.respondRejected(status: HttpStatusCode, retryAfterSeconds: Long? = null) {
+internal suspend fun ApplicationCall.respondRejected(status: HttpStatusCode, retryAfterSeconds: Long? = null) {
     if (retryAfterSeconds != null) response.header(HttpHeaders.RetryAfter, retryAfterSeconds.toString())
     respondText(HttpRules.REJECTED_BODY, ContentType.Application.Json, status)
 }
 
-private suspend fun ApplicationCall.respondUnavailable(status: HttpStatusCode) {
+internal suspend fun ApplicationCall.respondUnavailable(status: HttpStatusCode) {
     respondText(HttpRules.UNAVAILABLE_BODY, ContentType.Application.Json, status)
 }
 
 /** Reads the body once. Wrong content type -> 415, too large -> 400. Both with the generic body. */
-private suspend fun ApplicationCall.readBody(): ByteArray? {
+internal suspend fun ApplicationCall.readBody(): ByteArray? {
     if (!request.contentType().match(ContentType.Application.Json)) {
         respondRejected(HttpStatusCode.UnsupportedMediaType)
         return null
@@ -211,7 +219,7 @@ private suspend fun ApplicationCall.readBody(): ByteArray? {
     return bytes
 }
 
-private fun <T> decode(bytes: ByteArray, serializer: kotlinx.serialization.KSerializer<T>): T? = try {
+internal fun <T> decode(bytes: ByteArray, serializer: kotlinx.serialization.KSerializer<T>): T? = try {
     val text = String(bytes, Charsets.UTF_8)
     // kotlinx.serialization silently keeps the last of two equal keys, so duplicates are refused explicitly first.
     if (JsonDuplicateKeys.found(text)) null else strictJson.decodeFromString(serializer, text)
@@ -233,7 +241,7 @@ private fun stateJson(expiresAt: Instant?, status: String): String =
  * (anything that is not a cancellation) becomes a generic 500; cancellation is always rethrown. Nothing about the
  * failure is returned and only the class name is logged.
  */
-private suspend fun <T : Any> ApplicationCall.shaped(deps: PairingHttpDeps, block: suspend () -> T?): T? =
+internal suspend fun <T : Any> ApplicationCall.shaped(deps: PairingHttpDeps, block: suspend () -> T?): T? =
     try {
         block()
     } catch (e: CancellationException) {
@@ -245,7 +253,7 @@ private suspend fun <T : Any> ApplicationCall.shaped(deps: PairingHttpDeps, bloc
     }
 
 /** Execution phase: schema health first, then whatever needs the database. Nothing about a failure is ever returned. */
-private suspend fun ApplicationCall.guarded(deps: PairingHttpDeps, block: suspend () -> Unit) {
+internal suspend fun ApplicationCall.guarded(deps: PairingHttpDeps, block: suspend () -> Unit) {
     val healthy = withContext(Dispatchers.IO) { deps.schema.isHealthy() }
     if (!healthy) {
         respondUnavailable(HttpStatusCode.ServiceUnavailable)
@@ -296,7 +304,8 @@ private suspend fun ApplicationCall.shapeChallenge(): ChallengeRequest? {
         return null
     }
     val pairingId = body.pairingId
-    val shapeOk = if (purpose == PopPurpose.PAIRING_CREATE) {
+    // CREATE and SESSION are not bound to a pairing; every other purpose is.
+    val shapeOk = if (purpose == PopPurpose.PAIRING_CREATE || purpose == PopPurpose.SESSION) {
         pairingId == null
     } else {
         pairingId != null && PairingEngine.validPairingId(pairingId)

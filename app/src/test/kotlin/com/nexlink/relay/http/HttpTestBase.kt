@@ -16,6 +16,8 @@ import com.nexlink.relay.pairing.Pop
 import com.nexlink.relay.pairing.PopPurpose
 import com.nexlink.relay.pairing.PublicKeyMaterial
 import com.nexlink.relay.relayModule
+import com.nexlink.relay.session.PairingSessions
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -27,6 +29,7 @@ import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -125,9 +128,10 @@ abstract class HttpTestBase {
     protected fun engine(
         throttle: FailureThrottle = FailureThrottle(10, Duration.ofMinutes(10), clock),
         connectFn: () -> Connection = { connect() },
-        beforeCommit: (() -> Unit)? = null
+        beforeCommit: (() -> Unit)? = null,
+        origin: String = server
     ) = PairingEngine(
-        connectFn, server, clock, SecureRandom(), throttle,
+        connectFn, origin, clock, SecureRandom(), throttle,
         FailureThrottle(1000, Duration.ofMinutes(10), clock), beforeCommit
     )
 
@@ -137,8 +141,13 @@ abstract class HttpTestBase {
         limits: ChallengeLimits = ChallengeLimits(clock),
         connectFn: () -> Connection = { connect() },
         log: (String) -> Unit = {},
-        sourceOf: (io.ktor.server.application.ApplicationCall) -> String = { it.request.headers["X-Test-Source"] ?: "10.0.0.1" }
-    ) = PairingHttpDeps(engine, connectFn, schemaCheck, limits, sourceOf, clock, log, SecureRandom(), 0)
+        sourceOf: (io.ktor.server.application.ApplicationCall) -> String = { it.request.headers["X-Test-Source"] ?: "10.0.0.1" },
+        sessions: PairingSessions? = null,
+        origin: String = server
+    ) = PairingHttpDeps(
+        engine, connectFn, schemaCheck, limits, sourceOf, clock, log, SecureRandom(), 0,
+        serverOrigin = origin, sessionsOverride = sessions
+    )
 
     protected fun withApp(d: PairingHttpDeps, block: suspend ApplicationTestBuilder.() -> Unit) = testApplication {
         application { relayModule(UpProbe, d) }
@@ -283,6 +292,65 @@ abstract class HttpTestBase {
             c.commit()
         }
     }
+
+
+    // ---- H4 session helpers ----------------------------------------------------------------------
+
+    /** Full enrollment over HTTP: create -> activate -> confirm. Returns the pairing id; the pairing ends ACTIVE. */
+    protected suspend fun ApplicationTestBuilder.enrollActive(admin: Party, linked: Party, source: String? = null): String {
+        val pid = pid()
+        val code = newCode()
+        check(createOverHttp(admin, pid, code, source).status.value == 201) { "create failed" }
+        check(activateOverHttp(pid, linked, admin, code, source).status.value == 200) { "activate failed" }
+        check(confirmOverHttp(pid, admin, linked.fp, source).status.value == 200) { "confirm failed" }
+        check(pairingStatus(pid) == "ACTIVE") { "pairing not active" }
+        return pid
+    }
+
+    protected suspend fun ApplicationTestBuilder.sessionChallenge(source: String? = null): Challenge =
+        challenge(PopPurpose.SESSION, null, source)
+
+    /** One SESSION proof for one pairing; [signOrigin] lets a test sign for another relay origin. */
+    protected fun sessionPop(
+        pid: String, who: Party, role: PairingRole, ch: Challenge,
+        signer: Party = who, deviceId: String = who.id, signOrigin: String = server,
+        purpose: PopPurpose = PopPurpose.SESSION, pairingForPreimage: String = pid
+    ): ByteArray {
+        val pre = Pop.preimage(purpose, signOrigin, pairingForPreimage, deviceId, role, ch.nonce, ch.expiresAtMillis, who.fp, ByteArray(0))
+        return signer.sign(pre)
+    }
+
+    /** pairs of (pairingId, pop bytes) */
+    protected fun sessionJson(deviceId: String, ch: Challenge, proofs: List<Pair<String, ByteArray>>, nonce: ByteArray = ch.nonce): String =
+        buildJsonObject {
+            put("deviceId", deviceId)
+            put("challengeId", ch.id)
+            put("nonce", b64(nonce))
+            put("proofs", buildJsonArray {
+                proofs.forEach { (id, pop) ->
+                    add(buildJsonObject { put("pairingId", id); put("pop", b64(pop)) })
+                }
+            })
+        }.toString()
+
+    /** Asks for a SESSION challenge and posts one proof per (pairing, role) signed by [who]. */
+    protected suspend fun ApplicationTestBuilder.issueSession(
+        who: Party, pairings: List<Pair<String, PairingRole>>, source: String? = null
+    ): HttpResponse {
+        val ch = sessionChallenge(source)
+        return postJson("/v1/sessions", sessionJson(who.id, ch, pairings.map { (id, role) -> id to sessionPop(id, who, role, ch) }), source)
+    }
+
+    protected fun tokenOf(r: String): String = parse(r)["token"]!!.jsonPrimitive.content
+
+    protected suspend fun ApplicationTestBuilder.access(
+        pid: String, token: String?, deviceId: String?, authorization: String? = token?.let { "Bearer $it" }
+    ): HttpResponse = client.get("/v1/pairings/$pid/access") {
+        if (authorization != null) header("Authorization", authorization)
+        if (deviceId != null) header("X-NEXLINK-Device-Id", deviceId)
+    }
+
+    protected fun update(sql: String): Int = connectAs(user, password).use { c -> c.createStatement().use { it.executeUpdate(sql) } }
 
     // ---- database helpers ------------------------------------------------------------------------
 

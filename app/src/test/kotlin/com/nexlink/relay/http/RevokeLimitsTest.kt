@@ -40,7 +40,7 @@ class RevokeLimitsTest : HttpTestBase() {
     fun aSourceThatExhaustedL4StillGetsRevokeChallenges() {
         val limits = ChallengeLimits(clock)
         var n = 0
-        while (limits.tryAcquire(PopPurpose.SESSION, null, "10.6.0.4") == 0L && n < 1000) n++
+        while (limits.tryAcquire(PopPurpose.CODE_REISSUE, null, "10.6.0.4") == 0L && n < 1000) n++
         assertEquals(600, n)
         assertTrue(limits.tryAcquire(PopPurpose.PAIRING_STATUS, pairing, "10.6.0.4") > 0)
         assertEquals(0L, limits.tryAcquire(PopPurpose.PAIRING_REVOKE, pairing, "10.6.0.4"))

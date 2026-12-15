@@ -4,6 +4,7 @@ import com.nexlink.relay.http.ChallengeMaintenance
 import com.nexlink.relay.http.PairingHttpDeps
 import com.nexlink.relay.http.PairingRuntime
 import com.nexlink.relay.http.pairingRoutes
+import com.nexlink.relay.http.sessionRoutes
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
@@ -118,6 +119,9 @@ fun Application.relayModule(probe: DatabaseProbe, pairing: PairingHttpDeps? = nu
                     )
             }
         }
-        if (pairing != null) pairingRoutes(pairing)
+        if (pairing != null) {
+            pairingRoutes(pairing)
+            sessionRoutes(pairing)
+        }
     }
 }

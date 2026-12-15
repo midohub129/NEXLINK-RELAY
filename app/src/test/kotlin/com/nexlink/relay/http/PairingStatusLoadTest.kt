@@ -148,9 +148,9 @@ class PairingStatusLoadTest : HttpTestBase() {
         // the L4 ceiling itself still holds under this load: further requests from the source are refused at 600
         val before = limits.countL4(src)
         var allowed = 0
-        while (allowed <= 600 && limits.tryAcquire(PopPurpose.SESSION, null, src) == 0L) allowed++
+        while (allowed <= 600 && limits.tryAcquire(PopPurpose.CODE_REISSUE, null, src) == 0L) allowed++
         assertEquals(600 - before, allowed)
-        assertTrue(limits.tryAcquire(PopPurpose.SESSION, null, src) > 0)
+        assertTrue(limits.tryAcquire(PopPurpose.CODE_REISSUE, null, src) > 0)
     }
 
     private fun rows(): String = scalar(

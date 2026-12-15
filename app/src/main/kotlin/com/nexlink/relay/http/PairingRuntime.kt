@@ -46,7 +46,8 @@ object PairingRuntime {
             limits = ChallengeLimits(clock),
             sourceOf = defaultSourceResolver(trusted),
             clock = clock,
-            onStop = { pool.close() }
+            onStop = { pool.close() },
+            serverOrigin = origin
         )
     }
 }

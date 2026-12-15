@@ -62,7 +62,7 @@ class SchemaCheckOrderTest : HttpTestBase() {
             val cases = listOf(
                 // challenges
                 Triple("/v1/auth/challenges", "not json", HttpStatusCode.BadRequest),
-                Triple("/v1/auth/challenges", "{\"purpose\":\"SESSION\"}", HttpStatusCode.BadRequest),
+                Triple("/v1/auth/challenges", "{\"purpose\":\"CODE_REISSUE\"}", HttpStatusCode.BadRequest),
                 Triple("/v1/auth/challenges", "{\"purpose\":\"PAIRING_CREATE\",\"purpose\":\"PAIRING_CREATE\"}", HttpStatusCode.BadRequest),
                 Triple("/v1/auth/challenges", "{\"purpose\":\"PAIRING_ACTIVATE\"}", HttpStatusCode.BadRequest),
                 // create
