@@ -37,8 +37,9 @@ Message identity and ordering are separate:
 - `messageId` is the stable message identity supplied in the Android v3 envelope and is used for idempotency.
 - Server idempotency MUST be scoped by `(pairingId, authenticatedSender, messageId)`; sender identity is derived from the authenticated session, not trusted from the envelope.
 - The relay assigns `seq` only when accepting a new message.
-- A retry of the same message with the same `messageId` from the same authenticated sender within the same pairing MUST return the original acceptance and assigned `seq`; it MUST NOT create another message or allocate another sequence number.
-If the same `messageId` is received from the same authenticated sender within a pairing with a different authenticated envelope payload, the relay MUST reject it as an idempotency conflict and MUST NOT allocate a new `seq` or return the prior acceptance.
+- A retry of the same message with the same idempotency key `(pairingId, authenticatedSender, messageId)` and identical `signingBytes()` MUST return the original acceptance and assigned `seq`; it MUST NOT create another message or allocate another sequence number.
+- If the same idempotency key is received with different `signingBytes()` (the domain, protocol version and the eight signed fields; `signature` and raw JSON serialization are excluded), the relay MUST reject it as an idempotency conflict and MUST NOT allocate a new `seq` or return the prior acceptance. The relay MUST verify the signature before comparing, and MAY store only SHA-256(`signingBytes()`) for this purpose.
+- Clients that retry MUST resend the identical stored envelope; re-sealing produces a new `messageId`, `sentAt` and ciphertext and is a new message.
 - Persisting the message, its `messageId` idempotency record, and its assigned `seq` MUST be atomic.
 
 - Unknown protocol versions and malformed/oversized frames are rejected.

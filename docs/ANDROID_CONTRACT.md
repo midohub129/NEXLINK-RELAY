@@ -12,7 +12,7 @@ The Android client currently expects a JSON object representing a `RelayEnvelope
 
 ## 2. Envelope JSON
 
-The current wire object has exactly these required semantic fields:
+The current wire object contains these required semantic fields. The current Android parser does not reject additional unknown keys (see below).
 
 | Field | JSON type | Constraint / meaning |
 |---|---|---|
@@ -45,6 +45,8 @@ Example shape (illustrative values; not a valid authenticated message):
 ```
 
 Android uses `JSONObject` to encode/decode this object. The receiver requires all fields above and rejects a different protocol version. The current parser does not enforce rejection of unknown additional JSON keys; the relay MUST NOT rely on adding extra keys as a way to negotiate required semantics.
+
+The JSON types above describe what Android emits, not what its parser enforces. In Android's platform `org.json` (AOSP libcore, as checked against API 19 and main), `getInt`/`getLong` also accept numeric strings and truncate fractional values. Out-of-range handling differs by input: `getInt` narrows a non-`Integer` numeric value with `intValue()`, so a `Long` wraps, while a numeric string is parsed as a double, so an out-of-range value saturates; `getLong` on a numeric string loses precision beyond 2^53. `getString` also converts non-string values to text. The relay MUST parse these fields strictly and MUST NOT rely on equivalent leniency.
 
 ## 3. Signature contract (must be byte-for-byte compatible)
 
@@ -153,6 +155,8 @@ A future protocol version must define typed frames and explicit DTOs for at leas
 Android's default `ReplayGuard` rejects messages older than **10 minutes** (`DEFAULT_MAX_AGE_MILLIS`) and messages more than **2 minutes** in the future (`DEFAULT_MAX_FUTURE_SKEW_MILLIS`). Its durable replay key is `(pairingId, messageId)`.
 
 Therefore a relay queue that delivers a message more than 10 minutes after its `sentAt` will be rejected by the current Android receiver, even if the server retained it. This is a known compatibility constraint, not a server retention policy. Before enabling longer offline delivery, the product must choose whether to change Android's freshness policy in a future approved change, expire queued messages within the current acceptance window, or introduce an explicit, authenticated delivery-time/freshness design. Do not silently rewrite `sentAt`; it is signed and HPKE-bound.
+
+The current Android client does not persist sealed envelopes, so it cannot resend an identical envelope after a crash or restart; `SecureEnvelopeCodec.seal()` generates a new `messageId`, `sentAt` and ciphertext on every call, so a re-sealed message is a new message and may produce a duplicate notification. Resending the identical envelope can only succeed at the receiver while it is within the `ReplayGuard` window of its original `sentAt`. An outbox is outside this document's scope.
 
 Server idempotency MUST be scoped by `(pairingId, authenticatedSender, messageId)`, where `authenticatedSender` is derived from the authenticated session. Android's local replay store uses `(pairingId, messageId)`. Retries may redeliver the same envelope; recipient-side duplicate rejection is expected.
 
