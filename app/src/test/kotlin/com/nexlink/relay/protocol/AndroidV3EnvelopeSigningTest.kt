@@ -57,7 +57,7 @@ class AndroidV3EnvelopeSigningTest {
         assertContentEquals(
             byteArrayOf(0, 0, 0, 10, 0xD8.toByte(), 0xB1.toByte(), 0xD8.toByte(), 0xB3.toByte(),
                 0xD8.toByte(), 0xA7.toByte(), 0xD9.toByte(), 0x84.toByte(), 0xD8.toByte(), 0xA9.toByte()),
-            bytes.copyOfRange(34, 44)
+            bytes.copyOfRange(30, 44)
         )
     }
 
