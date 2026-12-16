@@ -1,5 +1,6 @@
 plugins {
     kotlin("jvm") version "2.1.20"
+    kotlin("plugin.serialization") version "2.1.20"
     application
 }
 
@@ -18,7 +19,10 @@ dependencies {
     implementation("org.flywaydb:flyway-core:11.8.2")
     implementation("org.flywaydb:flyway-database-postgresql:11.8.2")
     testImplementation(kotlin("test"))
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
     testImplementation("io.ktor:ktor-server-test-host-jvm:$ktorVersion")
+    // Test-only: real Tink keysets and signatures to prove the wire-level contract with Android.
+    testImplementation("com.google.crypto.tink:tink:1.18.0")
 }
 
 kotlin {

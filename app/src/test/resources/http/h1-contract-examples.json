@@ -1,0 +1,72 @@
+{
+  "contractVersion": "R-HTTP v2.4 / H1",
+  "note": "Shapes only. Values are fixed placeholders (public D0 keyset; repeated bytes elsewhere); not secrets.",
+  "challenges": {
+    "request": {
+      "purpose": "PAIRING_ACTIVATE",
+      "pairingId": "example-pairing-id-0000001"
+    },
+    "response": {
+      "challengeId": "AAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "expiresAtMillis": 1796000060000
+    }
+  },
+  "createPairing": {
+    "request": {
+      "pairingId": "example-pairing-id-0000001",
+      "adminDeviceId": "example-admin-device",
+      "adminSigningKeyset": "CKSl8bsIEmsKXwo3dHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUuY3J5cHRvLnRpbmsuRWQyNTUxOVB1YmxpY0tleRIiEiB9Rf2L3F57kMknNbqiH1saIpV/bt859WuuIm954tsXLBgDEAEYpKXxuwggAQ==",
+      "codeHash": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+      "challengeId": "AAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "pop": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD"
+    },
+    "response201": {
+      "status": "PENDING",
+      "expiresAtMillis": 1796000600000
+    }
+  },
+  "activate": {
+    "path": "/v1/pairings/example-pairing-id-0000001/activate",
+    "request": {
+      "code": "BAQEBAQEBAQEBAQEBAQEBA==",
+      "linkedDeviceId": "example-linked-device",
+      "linkedSigningKeyset": "CKSl8bsIEmsKXwo3dHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUuY3J5cHRvLnRpbmsuRWQyNTUxOVB1YmxpY0tleRIiEiB9Rf2L3F57kMknNbqiH1saIpV/bt859WuuIm954tsXLBgDEAEYpKXxuwggAQ==",
+      "challengeId": "AAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "pop": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD"
+    },
+    "response200": {
+      "status": "AWAITING_CONFIRMATION",
+      "expiresAtMillis": 1796000600000
+    }
+  },
+  "confirm": {
+    "path": "/v1/pairings/example-pairing-id-0000001/confirm",
+    "request": {
+      "adminDeviceId": "example-admin-device",
+      "linkedKeyFingerprint": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
+      "challengeId": "AAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "pop": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD"
+    },
+    "response200": {
+      "status": "ACTIVE"
+    }
+  },
+  "rejections": {
+    "body": {
+      "error": "REQUEST_REJECTED"
+    },
+    "statuses": {
+      "400": "malformed request (schema, size, encoding, keyset)",
+      "401": "every rejection that reaches the engine",
+      "415": "content type is not application/json",
+      "429": "rate or throttle limit, with Retry-After"
+    },
+    "unavailable": {
+      "error": "UNAVAILABLE"
+    }
+  }
+}
