@@ -38,6 +38,7 @@ Message identity and ordering are separate:
 - Server idempotency MUST be scoped by `(pairingId, authenticatedSender, messageId)`; sender identity is derived from the authenticated session, not trusted from the envelope.
 - The relay assigns `seq` only when accepting a new message.
 - A retry of the same message with the same `messageId` from the same authenticated sender within the same pairing MUST return the original acceptance and assigned `seq`; it MUST NOT create another message or allocate another sequence number.
+If the same `messageId` is received from the same authenticated sender within a pairing with a different authenticated envelope payload, the relay MUST reject it as an idempotency conflict and MUST NOT allocate a new `seq` or return the prior acceptance.
 - Persisting the message, its `messageId` idempotency record, and its assigned `seq` MUST be atomic.
 
 - Unknown protocol versions and malformed/oversized frames are rejected.
