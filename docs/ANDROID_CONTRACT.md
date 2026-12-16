@@ -154,7 +154,7 @@ Android's default `ReplayGuard` rejects messages older than **10 minutes** (`DEF
 
 Therefore a relay queue that delivers a message more than 10 minutes after its `sentAt` will be rejected by the current Android receiver, even if the server retained it. This is a known compatibility constraint, not a server retention policy. Before enabling longer offline delivery, the product must choose whether to change Android's freshness policy in a future approved change, expire queued messages within the current acceptance window, or introduce an explicit, authenticated delivery-time/freshness design. Do not silently rewrite `sentAt`; it is signed and HPKE-bound.
 
-Server idempotency should use the authenticated sender plus `messageId` (scoped to pairing as appropriate). Android's local replay store uses `(pairingId, messageId)`. Retries may redeliver the same envelope; recipient-side duplicate rejection is expected.
+Server idempotency MUST be scoped by `(pairingId, authenticatedSender, messageId)`, where `authenticatedSender` is derived from the authenticated session. Android's local replay store uses `(pairingId, messageId)`. Retries may redeliver the same envelope; recipient-side duplicate rejection is expected. Android's local replay store uses `(pairingId, messageId)`. Retries may redeliver the same envelope; recipient-side duplicate rejection is expected.
 
 ## 9. Server enforcement requirements
 
