@@ -31,7 +31,20 @@ These frame names are a roadmap, not a wire-compatible feature of Android v3.
 - `APP_ACK` is separate and must follow durable local Inbox storage.
 - Retries are expected; deduplication is mandatory.
 - Delivery is at-least-once, not exactly-once.
-- Ordering is scoped per sender within a pairing and allocated transactionally by the relay. Android v3 does not currently expose a sequence number to the application.
+- Ordering is scoped per pairing (shared across both devices in the pairing) and allocated transactionally by the relay as a single monotonic sequence. The relay is the sole authority that assigns `seq`; clients MUST NOT propose or allocate sequence numbers. The sequence is server-side metadata and is not part of the Android v3 RelayEnvelope JSON, signing bytes, or HPKE context. Android v3 does not currently expose a sequence number to the application.
+
+Message identity and ordering are separate:
+- `messageId` is the stable message identity supplied in the Android v3 envelope and is used for idempotency.
+- Server idempotency MUST be scoped by `(pairingId, authenticatedSender, messageId)`; sender identity is derived from the authenticated session, not trusted from the envelope.
+- The relay assigns `seq` only when accepting a new message.
+- A retry of the same message with the same `messageId` from the same authenticated sender within the same pairing MUST return the original acceptance and assigned `seq`; it MUST NOT create another message or allocate another sequence number.
+- Persisting the message, its `messageId` idempotency record, and its assigned `seq` MUST be atomic.
+
+## Ordering and catch-up considerations
+
+The pairing-wide sequence is shared by both devices. A device's catch-up cursor must track its progress through that shared sequence, not only messages whose sender is the other device. This includes accounting for the device's own submitted messages when they appear in the relay's pairing history.
+
+Each receiving device maintains its own durable progress state; a cursor is not a shared acknowledgement state for both participants. The current Android v3 client does not consume `seq` and does not implement this catch-up contract. The cursor format, gap recovery, and interaction with APP_ACK must be specified as part of a separately versioned transport extension before implementation.
 - Unknown protocol versions and malformed/oversized frames are rejected.
 - Sender identity is derived from the authenticated session; recipient identity is resolved from server-side pairing membership.
 
