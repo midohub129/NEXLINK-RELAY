@@ -40,13 +40,14 @@ Message identity and ordering are separate:
 - A retry of the same message with the same `messageId` from the same authenticated sender within the same pairing MUST return the original acceptance and assigned `seq`; it MUST NOT create another message or allocate another sequence number.
 - Persisting the message, its `messageId` idempotency record, and its assigned `seq` MUST be atomic.
 
+- Unknown protocol versions and malformed/oversized frames are rejected.
+- Sender identity is derived from the authenticated session; recipient identity is resolved from server-side pairing membership.
+
 ## Ordering and catch-up considerations
 
 The pairing-wide sequence is shared by both devices. A device's catch-up cursor must track its progress through that shared sequence, not only messages whose sender is the other device. This includes accounting for the device's own submitted messages when they appear in the relay's pairing history.
 
 Each receiving device maintains its own durable progress state; a cursor is not a shared acknowledgement state for both participants. The current Android v3 client does not consume `seq` and does not implement this catch-up contract. The cursor format, gap recovery, and interaction with APP_ACK must be specified as part of a separately versioned transport extension before implementation.
-- Unknown protocol versions and malformed/oversized frames are rejected.
-- Sender identity is derived from the authenticated session; recipient identity is resolved from server-side pairing membership.
 
 ## Message/receipt schema remains pending
 
