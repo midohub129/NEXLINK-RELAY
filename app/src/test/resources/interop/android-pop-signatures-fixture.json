@@ -1,0 +1,74 @@
+{
+  "fixtureFormatVersion": 1,
+  "note": "PUBLIC DATA ONLY: a Tink public keyset, the raw public key and Ed25519 signatures. No private key, no secret keyset, no token.",
+  "generatedBy": "NEXLINK Android instrumentation PopSignatureInteropTest on an Android 35 emulator, real AndroidPairingKeyVault key",
+  "androidCommit": "62d11f1c4ec4e13455d2435282117f2138a33400",
+  "androidCiRun": "https://github.com/midohub129/NEXLINK/actions/runs/49679668875",
+  "signingPublicKeysetBase64": "COy57YMOEmsKXwo3dHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUuY3J5cHRvLnRpbmsuRWQyNTUxOVB1YmxpY0tleRIiEiAOQb6L3cooiWjx/2Yc3wqiryOpXRYgpoX07cXyeVcHaRgDEAEY7Lntgw4gAQ==",
+  "rawPublicKeyBase64": "DkG+i93KKIlo8f9mHN8Koq8jqV0WIKaF9O3F8nlXB2k=",
+  "tinkKeyIdSigned": -528786196,
+  "tinkKeyIdUnsigned": 3766181100,
+  "vectorInputs": {
+    "serverId": "https://relay.example.test",
+    "pairingId": "pairing-001",
+    "nonceFirstByte": 0,
+    "challengeExpiresAtMillis": 1700000060000,
+    "signerFingerprintFirstByte": 160
+  },
+  "signatures": [
+    {
+      "purpose": "PAIRING_CREATE",
+      "deviceId": "device-a",
+      "role": "ADMIN",
+      "extraHex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "preimageLength": 225,
+      "preimageSha256": "c1f7287491065a34998256900954cf8d8209e6d12f2412ffc961f3696c5dd4ff",
+      "signatureBase64": "AeB7XOwsBYrh1lqunIVKcR7QUaFakQMLP6draSYV0DL7MtfIqLc4tKE+0uifO2oE+tksPI9B+YAZMTTL01jmJ6L0KIkN"
+    },
+    {
+      "purpose": "PAIRING_ACTIVATE",
+      "deviceId": "device-b",
+      "role": "LINKED",
+      "extraHex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "preimageLength": 260,
+      "preimageSha256": "f7a2a7766dc0e29749efa6895540a4bfc73b688369fc06f15226188e95844f36",
+      "signatureBase64": "AeB7XOxfkVnpOfpjvLUE7sVZuT6ExKqhqjSGyd8WQxMBWgHOSqRyzkGn/SkRgtydioClOY6CQ8MRVgKqwd7IOQ+rkMQE"
+    },
+    {
+      "purpose": "PAIRING_CONFIRM",
+      "deviceId": "device-a",
+      "role": "ADMIN",
+      "extraHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+      "preimageLength": 226,
+      "preimageSha256": "f6c6cdd7e229e67bcc4907e4e0240ad066963e4c92e17b8a9b8c192f8d861a93",
+      "signatureBase64": "AeB7XOwKDtxwfFd3UoyWG9rnzN2H8cgs7obSPd0GB4ykzyaYn0uCs78jzAyBL9q8xzU4AhuVoor0nGsk5LZ9wXVhAcEF"
+    },
+    {
+      "purpose": "PAIRING_STATUS",
+      "deviceId": "device-a",
+      "role": "ADMIN",
+      "extraHex": "",
+      "preimageLength": 193,
+      "preimageSha256": "f9dc61d44281b691987fdee570e59c22c25e61df995a244784b2e2fed1866e35",
+      "signatureBase64": "AeB7XOweu3o5us5tLAewrWjRQppXBCKKx4BM7alxS5sG+hLHLNIpUWktAe3g+/WOY+Ji2XNPSgxL3XV0T2LpN/Dyd/sJ"
+    },
+    {
+      "purpose": "PAIRING_REVOKE",
+      "deviceId": "device-b",
+      "role": "LINKED",
+      "extraHex": "",
+      "preimageLength": 194,
+      "preimageSha256": "53c585a734030807848ec0877043918b0afdef414ed55253f0ea42518f2b87c4",
+      "signatureBase64": "AeB7XOxZo1ywPepnKh5cjtgTNG3tLGHE/KMyE6UKSlYNvNWKzeMe4oRuRPob6dLLvwg9MSJO6Gxsc6rhBNLwQKAub8sJ"
+    },
+    {
+      "purpose": "SESSION",
+      "deviceId": "device-b",
+      "role": "LINKED",
+      "extraHex": "",
+      "preimageLength": 187,
+      "preimageSha256": "d22de57045fc30f34cf5b680a0d451aa0b8814a488a5b9d0191e0877729d0a04",
+      "signatureBase64": "AeB7XOxW165l941CyvwKLETHzwMnleXTBgt9NzBUwjHhRSByWKAeLoDnVbK0/0A4w4blG+jCj9l4/lRqqfs2n/CpXMsD"
+    }
+  ]
+}
